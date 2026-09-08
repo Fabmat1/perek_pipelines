@@ -64,6 +64,137 @@ def get_detector_noise(frame, default_gain=1.0, default_read_noise=0.0,
     return gain, read_noise
 
 
+def measure_detector_noise(flats, biases, gain_hdr=None, read_noise_hdr=None,
+                           verbose=False):
+    """Gain (e-/ADU) and read noise (e-) from a photon-transfer curve on two
+    flats and a bias pair. The header values are wrong; see the README. Falls
+    back to them if there are not two frames of each kind."""
+    def _pair(frames):
+        if not isinstance(frames, list) or len(frames) < 2:
+            return None
+        out = [np.asarray(open_or_coadd_frame(f), dtype=float)
+               for f in frames[:2]]
+        return out if out[0].shape == out[1].shape else None
+
+    def _sigma(diff):
+        return 1.4826 * np.median(np.abs(diff - np.median(diff))) / np.sqrt(2)
+
+    gain, read_noise = gain_hdr, read_noise_hdr
+    try:
+        zz = _pair(biases)
+        ff = _pair(flats)
+        if zz is None or ff is None:
+            raise ValueError("need two biases and two flats")
+        read_adu = _sigma(zz[0] - zz[1])
+
+        bias = 0.5 * (zz[0] + zz[1])
+        a, b = ff[0] - bias, ff[1] - bias
+        # the lamp drifts between exposures
+        bright = (a > 500) & (b > 500)
+        if bright.sum() < 10000:
+            raise ValueError("flats are too faint to transfer")
+        scale = np.median(a[bright]) / np.median(b[bright])
+        b = b * scale
+        level = 0.5 * (a + b)
+        diff = a - b
+
+        # one gain per decade of level, then the median
+        gains = []
+        for lo in (200, 400, 800, 1600, 3200, 6400, 12800):
+            sel = (level > lo) & (level < 2 * lo)
+            if sel.sum() < 5000:
+                continue
+            var = _sigma(diff[sel]) ** 2 - read_adu ** 2
+            if var > 0:
+                gains.append(np.median(level[sel]) / var)
+        if len(gains) < 3:
+            raise ValueError("not enough level range for a transfer curve")
+        gain = float(np.median(gains))
+        read_noise = float(read_adu * gain)
+        if verbose:
+            print("- detector: gain %.2f e-/ADU (header %s), read noise %.1f e- "
+                  "= %.1f ADU (header %s), from %d flat levels"
+                  % (gain, gain_hdr, read_noise, read_adu, read_noise_hdr,
+                     len(gains)))
+    except Exception as exc:
+        if verbose:
+            print("- could not measure gain and read noise (%s); using the "
+                  "header values" % exc)
+        return gain_hdr, read_noise_hdr
+
+    return gain, read_noise
+
+
+def resample_variance(wave_out, wave_in, var_in):
+    """Rebin a variance the way `resample` rebins a flux: each output pixel is
+    a weighted mean with weights a_i summing to one, so its variance is
+    sum(a_i^2 var_i). Output pixels the input grid does not fully cover get
+    `inf`."""
+    wave_in = np.asarray(wave_in, dtype=float)
+    wave_out = np.asarray(wave_out, dtype=float)
+    var_in = np.asarray(var_in, dtype=float)
+    nin, nout = len(wave_in), len(wave_out)
+    if nout == 0:
+        return np.zeros(0)
+    if nin < 2 or nout < 2:
+        return np.full(nout, np.inf)
+
+    if nin < int(nout / 1.2):
+        # `resample` interpolates rather than rebins here
+        j = np.clip(np.searchsorted(wave_in, wave_out) - 1, 0, nin - 2)
+        t = np.clip((wave_out - wave_in[j]) / np.diff(wave_in)[j], 0.0, 1.0)
+        out = (1 - t) ** 2 * var_in[j] + t ** 2 * var_in[j + 1]
+        out[(wave_out < wave_in[0]) | (wave_out > wave_in[-1])] = np.inf
+        return out
+
+    ein, eout = _bin_edges(wave_in), _bin_edges(wave_out)
+
+    # on the union of both grids' edges each piece falls in exactly one input
+    # and one output bin, and its width is its weight
+    edges = np.union1d(ein, eout)
+    lo, hi = edges[:-1], edges[1:]
+    width = hi - lo
+    mid = 0.5 * (lo + hi)
+    i = np.searchsorted(ein, mid) - 1
+    j = np.searchsorted(eout, mid) - 1
+    keep = (i >= 0) & (i < nin) & (j >= 0) & (j < nout) & (width > 0)
+    i, j, width = i[keep], j[keep], width[keep]
+
+    wsum = np.bincount(j, weights=width, minlength=nout)
+    wvar = np.bincount(j, weights=np.square(width) * var_in[i], minlength=nout)
+    out = np.full(nout, np.inf)
+    good = (wsum > 0) & (eout[:-1] >= ein[0]) & (eout[1:] <= ein[-1])
+    np.divide(wvar, np.square(wsum), out=out, where=good)
+    out[~good] = np.inf
+    return out
+
+
+def _bin_edges(wave):
+    """Pixel edges of a wavelength grid, as `resample` defines them."""
+    edges = np.empty(len(wave) + 1)
+    edges[1:-1] = 0.5 * (wave[1:] + wave[:-1])
+    edges[0] = wave[0] - 0.5 * (wave[1] - wave[0])
+    edges[-1] = wave[-1] + 0.5 * (wave[-1] - wave[-2])
+    return edges
+
+
+def _split_flats(flats, biases, min_each=2):
+    """Two bias-subtracted master flats from alternating halves of the
+    exposures, for `SpectralOrder._pattern_and_noise`. Each half keeps its own
+    biases so that nothing but the detector is common to the two. None if
+    there are too few exposures of either kind."""
+    for seq in (flats, biases):
+        if not isinstance(seq, list) or len(seq) < 2 * min_each:
+            return None
+    try:
+        out = [np.asarray(open_or_coadd_frame(flats[k::2]), dtype=float)
+               - np.asarray(open_or_coadd_frame(biases[k::2]), dtype=float)
+               for k in (0, 1)]
+    except Exception:
+        return None
+    return tuple(out) if out[0].shape == out[1].shape else None
+
+
 def get_barycorr(frame):
     """comute:"""
 
@@ -214,20 +345,23 @@ def _fit_continuum(wl, flx, poly_order):
     return lambda x: np.polyval(params, scale(x))
 
 
-def red_edge_keep(wl, flx, width=1.5):
-    """Drop the reddest `width` Angstrom of an order, and any non-finite pixel.
-"""
-    return np.isfinite(flx) & (wl < wl.max() - width)
+def edge_keep(wl, flx, width=1.5, blue_width=1.5):
+    """Drop `width` Angstrom off the red end and `blue_width` off the blue end
+    of an order, and any non-finite pixel. Flat cuts, not detections."""
+    keep = np.isfinite(flx) & (wl < wl.max() - width)
+    if blue_width > 0:
+        keep &= wl > wl.min() + blue_width
+    return keep
 
 
 def normalize_single_order(args):
     """Worker function for multiprocessing."""
     (i, wl, flx, poly_order, ignore_windows, smooth_width, floor_width,
-     edge_width, neighbours, runaway_range,
+     edge_width, blue_edge_width, neighbours, runaway_range,
      extrapolated_out, extrapolate_max, steep_range, max_poly_order,
      blaze, blaze_min, DEBUG_PLOTS) = args
 
-    keep = red_edge_keep(wl, flx, width=edge_width)
+    keep = edge_keep(wl, flx, width=edge_width, blue_width=blue_edge_width)
 
     # sigma_clip passes inf through, and one is enough to drag the continuum
     finite = np.isfinite(flx)
@@ -259,7 +393,8 @@ def normalize_single_order(args):
 
     poly_order = min(poly_order, max_poly_order)
     deg_mask = mask if blaze is None else (mask | (mask_intervals(
-        wl, ignore_windows) & red_edge_keep(wl, flx, width=edge_width)
+        wl, ignore_windows) & edge_keep(wl, flx, width=edge_width,
+                                        blue_width=blue_edge_width)
         & np.isfinite(flx)))
     raw_flx = median_filter(flx[deg_mask], size=smooth_width, mode="nearest")
     dynamic = np.percentile(raw_flx, 99) / max(np.percentile(raw_flx, 1), 1e-9)
@@ -281,7 +416,8 @@ def normalize_single_order(args):
                               where=np.isfinite(blaze_n) & (blaze_n >= blaze_min))
         sel = ((wl_n >= wl.min()) & (wl_n <= wl.max())
                & np.isfinite(flx_n) & mask_intervals(wl_n, ignore_windows)
-               & red_edge_keep(wl_n, flx_n, width=edge_width))
+               & edge_keep(wl_n, flx_n, width=edge_width,
+                           blue_width=blue_edge_width))
         if sel.sum() < 20:
             continue
         # match the neighbour's throughput to this order before using it
@@ -361,6 +497,7 @@ def poly_normalization(wls, flxs,
                        smooth_width=31,
                        floor_width=0.25,
                        edge_width=1.5,
+                       blue_edge_width=1.5,
                        use_neighbours=True,
                        runaway_range=3.0,
                        extrapolated_out=True,
@@ -387,7 +524,8 @@ def poly_normalization(wls, flxs,
                 for j in (i - 1, i + 1) if 0 <= j < len(wls)]
 
     args_list = [(i, wl, flxs[i], poly_order, ignore_windows, smooth_width,
-                  floor_width, edge_width, near(i), runaway_range,
+                  floor_width, edge_width, blue_edge_width, near(i),
+                  runaway_range,
                   extrapolated_out, extrapolate_max, steep_range,
                   max_poly_order, blazes[i], blaze_min, DEBUG_PLOTS)
                  for i, wl in enumerate(wls)]
@@ -424,7 +562,7 @@ def poly_normalization(wls, flxs,
                          ha="center", fontsize=7, color=fit)
 
     if DEBUG_PLOTS:
-        plt.title("Normalisation (blue = rising red edge, dropped)")
+        plt.title("Normalisation (blue = order edge, dropped)")
         plt.xlabel("Wavelength  /  Angstrom")
         plt.ylabel("Flux")
         plt.tight_layout()
@@ -548,7 +686,8 @@ def process_order(order_data):
     # Resample flux and flux_err
     flux_order = resample(wave_order_new, wave_order, flux_order, fill=0, verbose=False)
     if flux_err_order is not None:
-        flux_err_order = resample(wave_order_new, wave_order, flux_err_order, fill=0, verbose=False)
+        flux_err_order = np.sqrt(resample_variance(wave_order_new, wave_order,
+                                                   np.square(flux_err_order)))
     else:
         flux_err_order = estimate_noise(wave_order_new, flux_order)
 
@@ -789,7 +928,7 @@ def merge_orders(olist: list[SpectralOrder], normalize=True, margin=2, max_wl=89
         if errs is not None:
             errs = [None if e is None else e[k] for e, k in zip(errs, keeps)]
         if verbose:
-            print("- dropped %d pixels on rising red order edges" % ndrop)
+            print("- dropped %d pixels on the order edges" % ndrop)
 
     # only to get min and max wavelength
     wave_flat = np.concatenate(wave)
@@ -818,7 +957,7 @@ def merge_orders(olist: list[SpectralOrder], normalize=True, margin=2, max_wl=89
         plt.tight_layout()
         plt.show()
 
-    return common_wl, common_flx
+    return common_wl, common_flx, common_err
 
 
 def rolling_std(arr, window):
@@ -977,14 +1116,22 @@ def extract_spectrum(spectrum, flats, comps, biases, idcomp_offset="auto",
                      orders=None,
                      thar_list=None,
                      remove_scattered=True,
+                     pixel_flat=True,
                      DEBUG_PLOTS=False, **kwargs):
 
     radvel, bjd = get_barycorr(spectrum)
     gain, read_noise = get_detector_noise(spectrum, verbose=verbose)
+    gain, read_noise = measure_detector_noise(flats, biases, gain_hdr=gain,
+                                              read_noise_hdr=read_noise,
+                                              verbose=verbose)
 
     spectrum = open_or_coadd_frame(spectrum)
     spectrum_raw = np.asarray(spectrum, dtype=float)
+    n_flats = len(flats) if isinstance(flats, list) else 1
+    flat_halves = _split_flats(flats, biases)
     flats = open_or_coadd_frame(flats)
+    # before the scattered-light removal: the halo is real photons
+    flats_raw = np.asarray(flats, dtype=float)
     comps = combine_arcs(comps, verbose=verbose)
     biases = open_or_coadd_frame(biases)
     """
@@ -1038,11 +1185,20 @@ def extract_spectrum(spectrum, flats, comps, biases, idcomp_offset="auto",
         spectrum, flats, comps = _clean_scattered(
             spectrum, flats, comps, biases, orders, verbose=verbose)
 
+    if flat_halves is not None:
+        # the halves need the same halo off them as the master, or they share
+        # structure that is not the detector
+        halo = flats_raw - np.asarray(flats, dtype=float)
+        flat_halves = tuple(h - halo for h in flat_halves)
+
     if verbose: print("- extracting orders")
     args = [(o, times_sigma) for o in orders]
     frames = {"spectrum": spectrum, "flats": flats,
               "biases": biases, "comps": comps,
-              "spectrum_raw": spectrum_raw,
+              "spectrum_raw": spectrum_raw, "flats_raw": flats_raw,
+              "n_flats": n_flats, "pixel_flat": pixel_flat,
+              "flat_half1": None if flat_halves is None else flat_halves[0],
+              "flat_half2": None if flat_halves is None else flat_halves[1],
               "gain": gain, "read_noise": read_noise}
     with shared_pool(frames) as pool:
         results = list(tqdm(pool.imap(extract_order, args), total=len(args)))
@@ -1078,11 +1234,9 @@ def extract_spectrum(spectrum, flats, comps, biases, idcomp_offset="auto",
     # estimate spectral resolving power
     dres = estimate_resolution(orders, verbose=verbose, DEBUG_PLOTS=DEBUG_PLOTS)
 
-    wave_merged, flux_merged = merge_orders(orders,
-                                            normalize=normalize,
-                                            resolution=dres["R_med"],
-                                            DEBUG_PLOTS=DEBUG_PLOTS,
-                                            verbose=verbose)
+    wave_merged, flux_merged, err_merged = merge_orders(
+        orders, normalize=normalize, resolution=dres["R_med"],
+        DEBUG_PLOTS=DEBUG_PLOTS, verbose=verbose)
 
     barycorr_applied = bool(apply_barycorr and (radvel is not None))
     if barycorr_applied:
@@ -1098,13 +1252,23 @@ def extract_spectrum(spectrum, flats, comps, biases, idcomp_offset="auto",
     wave_merged = wave_merged[mask]
     flux_merged = flux_merged[mask]
     res_merged = res_merged[mask]
+    err_merged = err_merged[mask]
 
     mask = mask_section(flux_merged, tlo=0, thi=0.005, return_mask=True)
     wave_merged = wave_merged[mask]
     flux_merged = flux_merged[mask]
     res_merged = res_merged[mask]
+    err_merged = err_merged[mask]
 
-    noise = estimate_noise(wave_merged, flux_merged)
+    noise = err_merged
+    if not np.any(np.isfinite(noise) & (noise > 0)):
+        noise = estimate_noise(wave_merged, flux_merged)
+    else:
+        bad = ~np.isfinite(noise) | (noise <= 0)
+        if bad.any():
+            noise = noise.copy()
+            noise[bad] = np.interp(wave_merged[bad], wave_merged[~bad],
+                                   noise[~bad])
 
     dout = {"wave": wave_merged,
             "flux": flux_merged,

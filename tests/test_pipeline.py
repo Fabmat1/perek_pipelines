@@ -7,7 +7,9 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from echelle_reduction import (normalize_single_order, _fit_continuum,
-                               get_detector_noise, red_edge_keep)
+                               get_detector_noise, measure_detector_noise,
+                               edge_keep, resample_variance, _bin_edges)
+from resample_backend import resample
 from identify_orders import trace_windows, FALLBACK_WINDOWS
 from orders import SpectralOrder, gaussian_pixel_weights_2d
 from calibrate import (fit_dispersion, parse_idcomp,
@@ -20,10 +22,11 @@ from paths import select_idcomp_dir
 from blaze_model import blazes_for_orders, residual_continuum
 
 
-def _norm_args(wl, flx, ignore_windows, neighbours=(), extrapolated_out=True):
+def _norm_args(wl, flx, ignore_windows, neighbours=(), extrapolated_out=True,
+               blue_edge_width=1.5):
     """The positional argument tuple `normalize_single_order` expects."""
     return (0, wl, flx, 3, ignore_windows, 31, 0.25,
-            1.5, [(w, f, None) for w, f in neighbours], 3.0,
+            1.5, blue_edge_width, [(w, f, None) for w, f in neighbours], 3.0,
             extrapolated_out, 8.0, 6.0, 4,
             None, 0.20, False)
 
@@ -334,12 +337,20 @@ def test_normalize_marks_a_zero_continuum_instead_of_dividing_by_it():
         "pixels kept for the merge must have a usable normalisation"
 
 
-def test_red_edge_keep_cuts_only_the_red_end():
+def test_edge_keep_cuts_both_ends():
     wl = np.linspace(5000.0, 5100.0, 1000)
     flx = np.ones_like(wl)
-    keep = red_edge_keep(wl, flx, width=1.5)
-    assert keep[0] and not keep[-1]
+    keep = edge_keep(wl, flx, width=1.5, blue_width=1.5)
+    assert not keep[0] and not keep[-1]
     assert wl[keep].max() < wl.max() - 1.4
+    assert wl[keep].min() > wl.min() + 1.4
+
+
+def test_edge_keep_blue_width_zero_leaves_the_blue_end_alone():
+    wl = np.linspace(5000.0, 5100.0, 1000)
+    flx = np.ones_like(wl)
+    keep = edge_keep(wl, flx, width=1.5, blue_width=0.0)
+    assert keep[0] and not keep[-1]
 
 
 def test_output_stem_strips_glob_characters_from_the_object_name():
@@ -872,3 +883,201 @@ def _main():
 
 if __name__ == "__main__":
     sys.exit(_main())
+
+
+def test_resample_variance_matches_the_overlap_weights_of_the_flux_rebin():
+    """Variance under a rebin is sum(a^2 var), not sum(a var)."""
+    wave_in = np.linspace(5000.0, 5100.0, 2000)
+    wave_out = np.linspace(5005.0, 5095.0, 1300)
+    rng = np.random.default_rng(3)
+    var_in = rng.uniform(0.5, 2.0, len(wave_in))
+
+    got = resample_variance(wave_out, wave_in, var_in)
+
+    ein, eout = _bin_edges(wave_in), _bin_edges(wave_out)
+    for k in (0, 17, 650, len(wave_out) - 1):
+        overlap = np.clip(np.minimum(ein[1:], eout[k + 1])
+                          - np.maximum(ein[:-1], eout[k]), 0.0, None)
+        a = overlap / overlap.sum()
+        assert np.isclose(got[k], np.sum(np.square(a) * var_in))
+
+
+def test_resampling_sigma_as_a_flux_overstates_the_error():
+    """Pushing sigma through the flux resampler overestimates it."""
+    wave_in = np.linspace(5000.0, 5100.0, 2000)
+    wave_out = np.linspace(5005.0, 5095.0, 1300)
+    sigma_in = np.full(len(wave_in), 1.0)
+
+    as_flux = resample(wave_out, wave_in, sigma_in, fill=0.0)
+    as_variance = np.sqrt(resample_variance(wave_out, wave_in,
+                                            np.square(sigma_in)))
+
+    mid = slice(20, -20)
+    assert np.allclose(as_flux[mid], 1.0, atol=1e-6)
+    assert np.median(as_flux[mid] / as_variance[mid]) > 1.2
+
+
+def test_measure_detector_noise_recovers_a_known_gain(tmp_path=None):
+    """A synthetic photon-transfer pair."""
+    gain, read_adu = 1.4, 2.1
+    rng = np.random.default_rng(11)
+    shape = (400, 400)
+    level = np.linspace(200.0, 20000.0, shape[1])[None, :] * np.ones(shape)
+
+    def frame(seed):
+        r = np.random.default_rng(seed)
+        return (500.0 + r.normal(0.0, read_adu, shape)
+                + r.poisson(level * gain) / gain)
+
+    biases = [500.0 + rng.normal(0.0, read_adu, shape) for _ in range(2)]
+    flats = [frame(1), frame(2)]
+
+    g, rn = measure_detector_noise(flats, biases, gain_hdr=2.0,
+                                   read_noise_hdr=10.0)
+
+    assert abs(g - gain) < 0.1 * gain
+    assert abs(rn / g - read_adu) < 0.3 * read_adu
+
+
+def test_measure_detector_noise_falls_back_to_the_header():
+    assert measure_detector_noise([np.zeros((4, 4))], None, gain_hdr=2.0,
+                                  read_noise_hdr=10.0) == (2.0, 10.0)
+
+
+def test_science_error_scales_as_sqrt_flux_not_as_a_flat_continuum_level():
+    """A line core must be quoted a smaller absolute error than the
+    continuum beside it."""
+    n = 400
+    o = SpectralOrder(1)
+    flat = np.full(n, 10000.0)
+    profile = np.ones(n)
+    profile[180:220] = 0.4                       # an absorption line
+    counts = 5000.0 * profile
+    o.flat = flat.copy()
+    o.bias = np.zeros(n)
+    o.science = counts.copy()
+    o.science_var = counts / 1.4                 # pure photon noise, gain 1.4
+    o.apply_corrections(fixed_pattern=0.0)
+
+    core, cont = slice(190, 210), slice(300, 380)
+    ratio = np.median(o.science_err[core]) / np.median(o.science_err[cont])
+    assert abs(ratio - np.sqrt(0.4)) < 0.02, \
+        "quoted error should fall as sqrt(flux) into the line, got %.3f" % ratio
+
+
+def _flat_order(n=400, flat_level=1000.0, science=2000.0, flat_var=None,
+                pattern=None):
+    o = SpectralOrder(1)
+    flat = np.full(n, flat_level)
+    if pattern is not None:
+        flat = flat * pattern
+    o.flat = flat
+    o.bias = np.zeros(n)
+    o.science = np.full(n, science) * (1.0 if pattern is None else pattern)
+    o.science_var = np.zeros(n)                  # isolate the pattern term
+    o.flat_var = None if flat_var is None else np.full(n, flat_var)
+    return o
+
+
+def test_fixed_pattern_term_is_proportional_to_the_flux():
+    """With no pixel flat to divide by, the whole pattern is an error."""
+    o = _flat_order()
+    o.apply_corrections(fixed_pattern=0.01, pixel_flat=False)
+
+    assert np.allclose(o.science_err, 0.01 * 2.0)
+
+
+def test_pixel_flat_divides_the_response_out_when_the_flat_is_noiseless():
+    """A perfect pixel flat removes the pattern from flux and error."""
+    rng = np.random.default_rng(5)
+    pattern = 1.0 + rng.normal(0.0, 0.01, 400)
+    o = _flat_order(flat_var=1e-12, pattern=pattern)
+    o.apply_corrections(fixed_pattern=0.01, pixel_flat=True)
+
+    assert np.allclose(o.science, 2.0, rtol=1e-4), \
+        "the pattern should divide out of the flux"
+    assert np.median(o.science_err) < 0.01 * 0.01 * 2.0
+
+
+def test_pixel_flat_turns_itself_off_when_the_flat_is_too_faint():
+    """A flat whose noise swamps the response is left smoothed."""
+    rng = np.random.default_rng(6)
+    pattern = 1.0 + rng.normal(0.0, 0.01, 400)
+    # flat noise 20x the response it is meant to measure
+    o = _flat_order(flat_var=(0.2 * 1000.0) ** 2, pattern=pattern)
+    o.apply_corrections(fixed_pattern=0.01, pixel_flat=True)
+
+    assert np.max(np.abs(o.pixel_flat_weight)) < 0.01
+    assert abs(np.median(o.science_err) / (0.01 * 2.0) - 1.0) < 0.05
+
+
+def test_pixel_flat_shrinkage_never_makes_the_error_worse():
+    """The shrunk estimator beats both extremes at every flat brightness."""
+    p = 0.01
+    for rel in (0.001, 0.003, 0.01, 0.03, 0.1, 1.0):
+        o = _flat_order(flat_var=(rel * 1000.0) ** 2)
+        o.apply_corrections(fixed_pattern=p, pixel_flat=True)
+        got = float(np.median(o.science_err)) / 2.0
+        expected = p * rel / np.sqrt(p ** 2 + rel ** 2)
+        assert abs(got - expected) < 0.05 * expected
+        assert got <= p * 1.001
+
+
+def _halved_order(n=2000, level=8000.0, pattern_amp=0.002, flat_noise=0.001,
+                  seed=0):
+    """An order whose flat carries a known response through known noise."""
+    rng = np.random.default_rng(seed)
+    resp = 1.0 + rng.normal(0.0, pattern_amp, n)
+    o = SpectralOrder(1)
+    o.bias = np.zeros(n)
+    # each half is its own average of exposures, so its noise is independent
+    o.flat_half1 = level * resp * (1 + rng.normal(0, flat_noise * np.sqrt(2), n))
+    o.flat_half2 = level * resp * (1 + rng.normal(0, flat_noise * np.sqrt(2), n))
+    o.flat = 0.5 * (o.flat_half1 + o.flat_half2)
+    o.science = np.full(n, 2.0) * o.flat
+    o.science_var = np.zeros(n)
+    return o, resp
+
+
+def test_half_flat_covariance_recovers_the_response_and_the_noise():
+    """Covariance is the response, scatter is response plus noise."""
+    o, _ = _halved_order(pattern_amp=0.004, flat_noise=0.002)
+    p, sigma = o._pattern_and_noise(np.asarray(o.flat, float), 25, 0.0026)
+
+    assert abs(p - 0.004) < 0.25 * 0.004
+    assert abs(sigma - 0.002) < 0.25 * 0.002
+
+
+def test_half_flat_covariance_reports_nothing_when_there_is_nothing():
+    """A flat with no response at all must not manufacture one out of noise."""
+    o, _ = _halved_order(pattern_amp=0.0, flat_noise=0.02, seed=4)
+    p, sigma = o._pattern_and_noise(np.asarray(o.flat, float), 25, 0.0026)
+
+    assert p == 0.0, "found a %.4f response in a flat that has none" % p
+    assert abs(sigma - 0.02) < 0.25 * 0.02
+
+
+def test_pixel_flat_removes_the_response_it_can_measure():
+    """A well-measured response comes out of the flux and the error."""
+    o, resp = _halved_order(pattern_amp=0.004, flat_noise=0.0005, seed=1)
+    o.apply_corrections(fixed_pattern=0.0026, pixel_flat=True)
+
+    assert o.pixel_flat_weight > 0.9
+    left = np.std(o.science / 2.0 - 1.0)
+    assert left < 0.3 * 0.004, "the response is still in the flux (%.5f)" % left
+    assert np.median(o.science_err) / 2.0 < 0.4 * 0.004
+
+
+def test_pixel_flat_leaves_a_flat_it_cannot_measure_alone():
+    """A flat too noisy to see its own response must not be divided by."""
+    from scipy.ndimage import median_filter
+    o, _ = _halved_order(pattern_amp=0.002, flat_noise=0.05, seed=2)
+    o.apply_corrections(fixed_pattern=0.0026, pixel_flat=True)
+    smoothed = o.flat.copy()                      # what it divided by
+
+    assert o.pixel_flat_weight < 0.05
+    o2, _ = _halved_order(pattern_amp=0.002, flat_noise=0.05, seed=2)
+    o2.apply_corrections(fixed_pattern=0.0026, pixel_flat=False)
+    assert np.allclose(o.science, o2.science, rtol=1e-6)
+    assert np.allclose(smoothed, o2.flat)
+    assert abs(np.median(o.science_err) / 2.0 - 0.0026) < 0.2 * 0.0026

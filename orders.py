@@ -54,6 +54,12 @@ class SpectralOrder:
 
         self.science_err = None
         self.science_var = None
+        self.flat_var = None
+        self.flat_half1 = None
+        self.flat_half2 = None
+        self.flat_rel_err = None
+        self.pattern_measured = None
+        self.pixel_flat_weight = None
 
         self.wl = None
         self.pix = None
@@ -212,8 +218,12 @@ class SpectralOrder:
         self._store(type, intensities)
 
     def extract_variance_along_order(self, raw, bias, gain, read_noise,
-                                     times_sigma=2):
-        """Variance of the extracted science spectrum, in ADU^2 per pixel."""
+                                     times_sigma=2, nframes=1, store="science"):
+        """Variance of an extracted spectrum, in ADU^2 per pixel.
+
+        `nframes` is the number of exposures averaged into `raw`; `store` is
+        "science" or "flat".
+        """
         raw = np.asarray(raw, dtype=float)
         bias = np.asarray(bias, dtype=float)
         ny, nx = raw.shape
@@ -223,8 +233,83 @@ class SpectralOrder:
         yc = np.clip(y_pixels, 0, ny - 1)
         counts = raw[yc, columns[:, None]] - bias[yc, columns[:, None]]
         var_pix = np.maximum(counts, 0.0) / gain + (read_noise / gain) ** 2
-        self.science_var = np.einsum("ij,ij->i", var_pix, np.square(weights))
-        return self.science_var
+        var = np.einsum("ij,ij->i", var_pix, np.square(weights)) \
+            / max(int(nframes), 1)
+        setattr(self, "%s_var" % store, var)
+        return var
+
+    def _pattern_and_noise(self, norm_flat, win, fallback_p, min_sigma=1e-5):
+        """Amplitude p of the detector's pixel response and the flat's noise
+        sigma, from two half-master flats that share the detector and nothing
+        else:
+
+            p^2 = <r1 r2>,  p^2 + sigma^2 = <((r1+r2)/2)^2>,
+            r = flat / median(flat, win) - 1
+
+        Falls back to the propagated flat variance and `fallback_p` when there
+        is only one master flat.
+        """
+        h1, h2 = self.flat_half1, self.flat_half2
+        if h1 is not None and h2 is not None:
+            rs = []
+            for h in (np.asarray(h1, float), np.asarray(h2, float)):
+                sm = median_filter(h, size=win)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    r = np.divide(h, sm, out=np.ones_like(h), where=sm != 0) - 1.0
+                rs.append(np.where(np.isfinite(r), r, 0.0))
+            r1, r2 = rs
+            cut = max(int(0.1 * len(r1)), 1)
+            r1, r2 = r1[cut:-cut], r2[cut:-cut]
+            # a fixed cut would keep the structure and throw away the noise
+            keep = np.ones(r1.shape, bool)
+            for _ in range(3):
+                if keep.sum() < 50:
+                    break
+                mean = 0.5 * (r1 + r2)
+                scale = 1.4826 * np.median(np.abs(mean[keep]
+                                                  - np.median(mean[keep])))
+                if not np.isfinite(scale) or scale <= 0:
+                    break
+                keep = (np.abs(r1) < 5 * scale) & (np.abs(r2) < 5 * scale)
+            if keep.sum() > 50:
+                a, b = r1[keep], r2[keep]
+                prod = a * b
+                p2 = float(np.mean(prod))
+                tot = float(np.mean(np.square(0.5 * (a + b))))
+                # the covariance has to be detected, not merely positive;
+                # n/3 because the high-passed ratio is not independent
+                se = float(np.std(prod)) / np.sqrt(max(prod.size / 3.0, 1.0))
+                if p2 < 3.0 * se:
+                    p2 = 0.0
+                p = np.sqrt(max(p2, 0.0))
+                sig = np.sqrt(max(tot - p2, 0.0))
+                return max(p, 0.0), max(sig, min_sigma)
+
+        sig = self._flat_relative_noise(norm_flat)
+        if sig is None:
+            return None
+        return float(fallback_p), float(np.median(sig))
+
+    def _flat_relative_noise(self, norm_flat, min_sigma=1e-4):
+        """Relative noise of the extracted master flat, per pixel.
+
+        Prefers the propagated `flat_var`; without it, the scatter of the
+        flat about its own median filter, which is an upper limit.
+        """
+        lvl = np.abs(np.asarray(norm_flat, float))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            if self.flat_var is not None:
+                sig = np.divide(np.sqrt(np.asarray(self.flat_var, float)), lvl,
+                                out=np.full_like(lvl, np.inf), where=lvl > 0)
+            elif self.flat is not None:
+                resid = np.asarray(self.flat, float) - norm_flat
+                mad = 1.4826 * np.median(np.abs(resid - np.median(resid)))
+                sig = np.divide(np.full_like(lvl, mad), lvl,
+                                out=np.full_like(lvl, np.inf), where=lvl > 0)
+            else:
+                return None
+        sig = np.where(np.isfinite(sig), sig, np.inf)
+        return np.maximum(sig, min_sigma)
 
     def _store(self, type, intensities):
         """File an extracted 1D spectrum under the frame type it came from."""
@@ -232,6 +317,8 @@ class SpectralOrder:
             self.bias = intensities
         elif type == "flat":
             self.flat = intensities
+        elif type in ("flat_half1", "flat_half2"):
+            setattr(self, type, intensities)
         elif type == "comparison" or type == "comp":
             self.comparison = intensities
         elif type == "science":
@@ -278,10 +365,16 @@ class SpectralOrder:
     def apply_corrections(self, med_win_size=25, min_win_size=15, max_win_size=15,
                           comparison=False, gain=1.0, read_noise=0.0,
                           flat_noise_target=0.02, max_win_flat=601,
+                          fixed_pattern=0.0026, pixel_flat=True,
                           DEBUG_PLOTS=False):
-        """`gain` in e-/ADU and `read_noise` in e- are only used by the
-        fallback in the science-error branch; the real propagation happens
-        in `extract_variance_along_order`, which sees the raw frame."""
+        """`gain` and `read_noise` are only used by the fallback in the
+        science-error branch; the real propagation happens in
+        `extract_variance_along_order`.
+
+        `pixel_flat` divides by the flat pixel by pixel wherever the flat is
+        bright enough. `fixed_pattern` is the assumed pixel-response
+        amplitude, used only where it cannot be measured.
+        """
 
         DEBUG_PLOTS = False
 
@@ -310,6 +403,8 @@ class SpectralOrder:
             plt.tight_layout()
             plt.show()
 
+        flat_raw = None if self.flat is None else np.asarray(self.flat,
+                                                             float).copy()
         if self.flat is not None:
             norm_flat = median_filter(self.flat, size=med_win_size)
             resid = self.flat - norm_flat
@@ -318,12 +413,15 @@ class SpectralOrder:
                 flat_sigma = 0.0
 
             level = float(np.median(norm_flat))
+            flat_win = med_win_size
             if flat_sigma > 0 and level > 0:
-                want = (1.253 * flat_sigma / (flat_noise_target * level)) ** 2
-                win = int(np.clip(want, med_win_size, max_win_flat))
+                win = int(np.clip((1.253 * flat_sigma
+                                   / (flat_noise_target * level)) ** 2,
+                                  med_win_size, max_win_flat))
                 if win > med_win_size:
                     norm_flat = median_filter(self.flat, size=win)
                     flat_sigma /= np.sqrt(win / med_win_size)
+                    flat_win = win
             self.flat = norm_flat
 
         if (self.science is not None) and (self.flat is not None):
@@ -333,18 +431,45 @@ class SpectralOrder:
                 else:
                     var_sci = np.abs(self.science) / gain \
                         + (read_noise / gain) ** 2
-                var_flat = np.full_like(norm_flat, flat_sigma ** 2)
-                ratio = np.divide(self.science, norm_flat,
+
+                # response p measured through noise sigma, so the estimator
+                # that minimises the error is the shrunk one
+                divisor, pat = norm_flat, np.full_like(norm_flat,
+                                                       fixed_pattern)
+                if pixel_flat and flat_raw is not None:
+                    # `med_win_size`, never the widened `flat_win`: the pixel
+                    # response is what lives below one filter width
+                    meas = self._pattern_and_noise(norm_flat, med_win_size,
+                                                   fixed_pattern)
+                    if meas is not None:
+                        p_meas, sig = meas
+                        w = p_meas ** 2 / (p_meas ** 2 + sig ** 2) \
+                            if (p_meas + sig) > 0 else 0.0
+                        hf = median_filter(np.asarray(flat_raw, float),
+                                           size=med_win_size)
+                        pixel = np.divide(
+                            np.asarray(flat_raw, float), hf,
+                            out=np.ones_like(norm_flat), where=hf != 0)
+                        corr = np.clip(w * (pixel - 1.0), -0.5, 0.5)
+                        divisor = norm_flat * (1.0 + corr)
+                        # what the flat could not measure is still there
+                        p_true = max(p_meas, fixed_pattern)
+                        pat = np.full_like(norm_flat, np.hypot(
+                            (1.0 - w) * p_true, w * sig))
+                        self.pixel_flat_weight = float(w)
+                        self.pattern_measured = float(p_meas)
+
+                ratio = np.divide(self.science, divisor,
                                   out=np.full_like(norm_flat, np.inf),
-                                  where=norm_flat != 0)
-                rel = np.sqrt(
-                    np.divide(var_sci, np.square(self.science),
-                              out=np.full_like(var_sci, np.inf),
-                              where=self.science != 0)
-                    + np.divide(var_flat, np.square(norm_flat),
-                                out=np.full_like(var_flat, np.inf),
-                                where=norm_flat != 0))
-                self.science_err = np.abs(ratio) * rel
+                                  where=divisor != 0)
+                # a continuum tilt, not per-pixel scatter
+                self.flat_rel_err = float(flat_sigma / level) \
+                    if level > 0 else float("nan")
+                var_norm = np.divide(
+                    var_sci, np.square(divisor),
+                    out=np.full_like(norm_flat, np.inf),
+                    where=divisor != 0)
+                self.science_err = np.sqrt(var_norm + np.square(pat * ratio))
             self.science = ratio
 
         if comparison and self.comparison is not None:
@@ -381,7 +506,19 @@ def extract_order(o_args):
     if raw is not None:
         o.extract_variance_along_order(raw, biases, gain, read_noise,
                                        times_sigma=times_sigma)
+    for half in ("flat_half1", "flat_half2"):
+        frame = shared(half, None)
+        if frame is not None:
+            o.extract_along_order(frame, half, times_sigma=times_sigma)
+    flats_raw = shared("flats_raw", None)
+    if flats_raw is not None:
+        o.extract_variance_along_order(flats_raw, biases, gain, read_noise,
+                                       times_sigma=times_sigma,
+                                       nframes=shared("n_flats", 1),
+                                       store="flat")
     o.apply_corrections(comparison=True, gain=gain, read_noise=read_noise,
+                        fixed_pattern=shared("fixed_pattern", 0.0026),
+                        pixel_flat=shared("pixel_flat", True),
                         DEBUG_PLOTS=False)
     return o
 
