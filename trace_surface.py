@@ -114,27 +114,24 @@ def measure_light(frame, trace, spacing, nblock=16, nsigma=5):
     return np.array(out).reshape(-1, 3)
 
 
-def fit_trace_surface(orders, frame, min_coverage=0.8, max_new=12,
+def fit_trace_surface(traces, frame, min_coverage=0.8, max_new=12,
                       min_blocks=8):
-    """Surface through the traces of `orders` and the light in `frame`.
+    """Surface through the (x, y, width) `traces` and the light in `frame`.
 
     Returns (surface, order numbers it covers, order number per trace).
     """
     frame = np.asarray(frame, dtype=float)
     nx = frame.shape[1]
     columns = np.arange(nx)
-    k = number_traces([np.polyval(o.solution, nx / 2) for o in orders])
+    k = number_traces([np.interp(nx / 2, px, py) for px, py, _ in traces])
 
     x, order, y = [], [], []
-    for o, kk in zip(orders, k):
-        px = np.asarray(o.pixel_x, dtype=float)
+    for (px, py, _), kk in zip(traces, k):
         if not np.isfinite(kk) or np.ptp(px) < min_coverage * nx:
             continue
-        good = np.ones(len(px), bool) if o.pixel_mask_good is None \
-            else np.asarray(o.pixel_mask_good, bool)
-        x.append(px[good])
-        y.append(np.asarray(o.pixel_y, dtype=float)[good])
-        order.append(np.full(good.sum(), kk))
+        x.append(px)
+        y.append(py)
+        order.append(np.full(len(px), kk))
     if len(x) < 15:
         raise ValueError("only %d complete traces" % len(x))
     x, order, y = map(np.concatenate, (x, order, y))
@@ -186,14 +183,13 @@ def fit_trace_surface(orders, frame, min_coverage=0.8, max_new=12,
     return surface, np.arange(lo, hi + 1), k
 
 
-def _width_surface(orders, k, nx, ks, min_coverage=0.8):
+def _width_surface(traces, k, nx, ks, min_coverage=0.8):
     """Trace FWHM against pixel and order, from the complete traces."""
     x, order, width = [], [], []
-    for o, kk in zip(orders, k):
-        px = np.asarray(o.pixel_x, dtype=float)
+    for (px, _, fwhm), kk in zip(traces, k):
         if kk in ks and np.ptp(px) >= min_coverage * nx:
             x.append(px)
-            width.append(np.asarray(o.order_width, dtype=float))
+            width.append(fwhm)
             order.append(np.full(len(px), kk))
     x, order, width = map(np.concatenate, (x, order, width))
     lo, hi = order.min(), order.max()
@@ -203,28 +199,24 @@ def _width_surface(orders, k, nx, ks, min_coverage=0.8):
     return lambda px, kk: np.clip(surface(px, np.clip(kk, lo, hi)), 2.0, 9.0)
 
 
-def regular_orders(orders, frame, verbose=False):
+def regular_orders(traces, frame, verbose=False):
     """Orders with their traces taken from one smooth surface: gaps filled,
     faint outer orders added, stray traces gone."""
     nx = np.shape(frame)[1]
-    surface, ks, k = fit_trace_surface(orders, frame)
-    width = _width_surface(orders, k, nx, ks)
+    surface, ks, k = fit_trace_surface(traces, frame)
+    width = _width_surface(traces, k, nx, ks)
     columns = np.linspace(0, nx - 1, 100)
     out = []
     for i, kk in enumerate(ks):
         o = SpectralOrder(i + 1)
         o.pixel_x = columns
-        o.pixel_y = surface(columns, kk)
-        o.pixel_y_err = np.full(len(columns), surface.rms)
         o.order_width = width(columns, kk)
-        o.pixel_mask_good = np.ones(len(columns), bool)
-        o.solution = np.polyfit(columns, o.pixel_y, 3)
-        o.rms = surface.rms
+        o.solution = np.polyfit(columns, surface(columns, kk), 3)
         out.append(o)
     if verbose:
         found = {kk for kk in k if np.isfinite(kk)}
         print("- %d orders on one trace surface (rms %.3f px): %d added, "
               "%d stray traces dropped"
               % (len(out), surface.rms, len(set(ks) - found),
-                 len(orders) - len(found & set(ks))))
+                 len(traces) - len(found & set(ks))))
     return out

@@ -4,6 +4,7 @@ One smooth surface m*lambda(x, m) is fitted to the ThAr lines of all orders.
 Order numbers and the shift against the seed come from counting arc lines that
 land on catalogue wavelengths.
 """
+import json
 import warnings
 
 import numpy as np
@@ -11,7 +12,7 @@ from numpy.polynomial import chebyshev
 from scipy.ndimage import median_filter, percentile_filter
 from scipy.signal import find_peaks
 
-from grating import C_KMS, order_numbers
+from tools import C_KMS
 
 FWHM = 2 * np.sqrt(2 * np.log(2))
 
@@ -136,42 +137,12 @@ class Seed:
         return np.polyval(self.row_to_m, np.asarray(rows) - self.rows)
 
 
-def seed_from_tables(tables, npix=2048, min_lines=5):
-    """Seed from {aperture row: line table}; wrong tables are outvoted."""
-    rows, centres, lines = [], [], []
-    for row, table in sorted(tables.items()):
-        x, wave = np.asarray(table)[:, 0], np.asarray(table)[:, 2]
-        if len(x) < min_lines:
-            continue
-        coef = np.polyfit(x - npix / 2, wave, 2)
-        rows.append(row)
-        centres.append(coef[-1])
-        lines.append((x, wave))
-    m = order_numbers(centres)
-    placed = np.isfinite(m)
-    if placed.sum() < 10:
-        raise ValueError("the reference line tables do not form an echelle")
-
-    x = np.concatenate([q[0] for q, p in zip(lines, placed) if p])
-    wave = np.concatenate([q[1] for q, p in zip(lines, placed) if p])
-    order = np.concatenate([np.full(len(q[0]), mm)
-                            for q, mm, p in zip(lines, m, placed) if p])
-    m_range = (np.nanmin(m), np.nanmax(m))
-    keep = np.ones(len(x), bool)
-    # a stiff surface first: it cannot follow a misidentified order
-    for degree in ((2, 2), (3, 2), (4, 3), DEGREE):
-        for _ in range(8):
-            surface = Surface(npix, m_range, degree).fit(
-                x[keep], order[keep], wave[keep])
-            v = (surface(x, order) - wave) / wave * C_KMS
-            new = np.abs(v) < max(5 * robust_std(v[keep]), 0.5)
-            if (new == keep).all():
-                break
-            keep = new
-    rows = np.asarray(rows, dtype=float)[placed]
-    mid = float(np.mean(rows))
-    row_to_m = np.polyfit(rows - mid, m[placed], 4)
-    return Seed(surface, row_to_m, mid)
+def load_seed(path):
+    with open(path) as file:
+        d = json.load(file)
+    surface = Surface(d["npix"], d["m_range"], tuple(d["degree"]))
+    surface.coef = np.array(d["coef"])
+    return Seed(surface, np.array(d["row_to_m"]), d["mid_row"])
 
 
 def nearest(catalogue, wave):
@@ -477,7 +448,7 @@ def solve_arc(spectra, rows, seed, catalogue, intensity=None, saturated=None,
 
 def apply_solution(orders, solution, min_lines=MIN_LINES, verbose=False):
     """Store the solution on the orders; those beyond the lines get none."""
-    pix = np.arange(len(orders[0].comparison)) + 1.0
+    pix = np.arange(len(orders[0].arc)) + 1.0
     count = np.bincount(solution["index"], minlength=len(orders))
     m = solution["m"]
     # the surface holds a little beyond the last well-sampled order
@@ -495,13 +466,10 @@ def apply_solution(orders, solution, min_lines=MIN_LINES, verbose=False):
             continue
         o.order_number = int(m[i])
         o.wl = wl
-        o.pix = np.arange(len(pix))
-        o.dispersion_ok = True
         o.wl_predicted = bool(count[i] < min_lines)
         o.cal_pix = solution["x"][mine]
         o.cal_wl = solution["wave"][mine]
-        o.cal_pix_fwhm = solution["fwhm"][mine]
-        o.cal_wl_fwhm = o.cal_pix_fwhm * np.abs(
+        o.cal_wl_fwhm = solution["fwhm"][mine] * np.abs(
             solution["surface"].dispersion(o.cal_pix, m[i]))
     if verbose:
         got = sorted(o.order_number for o in orders if o.wl is not None)

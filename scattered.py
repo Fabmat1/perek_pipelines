@@ -3,29 +3,29 @@ import numpy as np
 from scipy.ndimage import median_filter
 
 
-def _order_centres(orders, column, nrow, min_separation=3.0):
-    """Order centres in one column, sorted, near-duplicates dropped."""
-    y = []
-    for o in orders:
-        if o.solution is None:
-            continue
-        v = float(np.polyval(np.asarray(o.solution), column)) \
-            if not callable(getattr(o, "evaluate", None)) else float(o.evaluate(column))
-        if 0 <= v < nrow:
-            y.append(v)
-    if not y:
-        return np.empty(0)
-    y = np.sort(np.asarray(y, float))
-    keep = [y[0]]
-    for v in y[1:]:
-        if v - keep[-1] > min_separation:
-            keep.append(v)
-    return np.asarray(keep)
+def _along(traces, column, row, halfcol):
+    """Columns around one, and how many rows the order nearest to `row` moves
+    over them."""
+    near = np.clip(np.arange(column - halfcol, column + halfcol + 1),
+                   0, traces.shape[1] - 1)
+    trace = traces[np.argmin(np.abs(traces[:, column] - row))]
+    return near, np.round(trace[near] - trace[column]).astype(int)
+
+
+def _overlapping_wings(rise1, rise2):
+    """Light of both neighbouring orders in the middle of a gap, from the rise
+    1 and 2 px beside it: exponential wings add up to a cosh."""
+    most = max(rise2, 0) / 6
+    if rise1 <= 0 or rise2 <= 4 * rise1:
+        return most
+    return min(2 * rise1 ** 2 / (rise2 - 4 * rise1), most)
 
 
 def background(image, orders, colstep=32, halfwin=3, pad=3, tail=4,
-               smooth_columns=7, quantile=25.0):
-    """Model the scattered-light halo under `image`."""
+               smooth_columns=7, quantile=25.0, halfcol=48):
+    """Model the scattered-light halo under `image`: the middle of every gap,
+    averaged along the orders, less the order wings that overlap there; a low
+    quantile outside the order block."""
     image = np.asarray(image, dtype=float)
     nrow, ncol = image.shape
 
@@ -34,10 +34,13 @@ def background(image, orders, colstep=32, halfwin=3, pad=3, tail=4,
         columns = np.append(columns, ncol - 1)
 
     rows = np.arange(nrow)
+    traces = np.array([o.evaluate(np.arange(ncol)) for o in orders])
+    window = np.arange(-halfwin, halfwin + 1)
     profiles = np.empty((len(columns), nrow))
 
     for j, c in enumerate(columns):
-        centres = _order_centres(orders, c, nrow)
+        centres = np.sort(traces[:, c])
+        centres = centres[(centres >= 0) & (centres < nrow)]
         if len(centres) < 2:
             profiles[j] = np.median(image[:, c])
             continue
@@ -57,10 +60,16 @@ def background(image, orders, colstep=32, halfwin=3, pad=3, tail=4,
 
         values = np.empty(len(samples))
         for k, m in enumerate(samples):
-            m = int(round(m))
-            lo = max(0, m - halfwin)
-            hi = min(nrow, m + halfwin + 1)
-            values[k] = np.percentile(image[lo:hi, c], quantile)
+            near, shift = _along(traces, c, m, halfcol)
+            strip = int(round(m)) + window[:, None] + shift
+            cut = np.median(image[np.clip(strip, 0, nrow - 1), near], axis=1)
+            if centres[0] < m < centres[-1]:
+                middle = cut[halfwin]
+                rise = [0.5 * (cut[halfwin - r] + cut[halfwin + r]) - middle
+                        for r in (1, 2)]
+                values[k] = middle - _overlapping_wings(*rise)
+            else:
+                values[k] = np.percentile(cut, quantile)
 
         profiles[j] = np.interp(rows, samples, values)
 
@@ -72,8 +81,7 @@ def background(image, orders, colstep=32, halfwin=3, pad=3, tail=4,
     for r in range(nrow):
         bg[r] = np.interp(np.arange(ncol), columns, profiles[:, r])
 
-    # a floor may not exceed the frame, or subtraction invents negative flux
-    return np.minimum(bg, image)
+    return bg
 
 
 def remove_background(image, orders, verbose=False, label="", **kwargs):
