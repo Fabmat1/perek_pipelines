@@ -14,5 +14,4 @@ __pycache__/
 reduce*
 snr_vs_expval*
 fit_balmer_rv.py
-
 aux/

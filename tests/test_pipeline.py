@@ -1,35 +1,37 @@
 """Regression tests for the reduction pipeline."""
 import os
 import sys
+import tempfile
 
 import numpy as np
+from astropy.io import fits
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from echelle_reduction import (normalize_single_order, _fit_continuum,
-                               get_detector_noise, measure_detector_noise,
-                               edge_keep, resample_variance, _bin_edges,
-                               order_outputs)
-from resample_backend import resample
-from identify_orders import trace_windows, FALLBACK_WINDOWS
-from orders import SpectralOrder, gaussian_pixel_weights_2d
-from calibrate import (fit_dispersion, parse_idcomp,
-                       solve_dispersion_shift, solve_dispersion_shifts)
+from cosmics import find_cosmics
+from continuum import edge_keep, fit_continuum, poly_normalization
+from detector import GAIN, READ_NOISE, measure_detector_noise
+from echelle_reduction import order_outputs
+from frames import (clean_biases, cross_profile, displaced, load_night,
+                    profile_shift, FLAT_OFFSET)
+from identify_orders import find_orders, select_trace_frames, trace_images
+from merge import _bin_edges, merge_resolution, rebin
+from orders import FIXED_PATTERN, SpectralOrder, flat_field, pixel_response
 import tools
-from tools import shared, publish_shared, polynomial
-import grating
 from template import output_stem
-from paths import select_idcomp_dir
+from scattered import remove_background
 from blaze_model import blazes_for_orders, residual_continuum
 
 
-def _norm_args(wl, flx, ignore_windows, neighbours=(), extrapolated_out=True,
-               blue_edge_width=1.5):
-    """The positional argument tuple `normalize_single_order` expects."""
-    return (0, wl, flx, 3, ignore_windows, 31, 0.25,
-            1.5, blue_edge_width, [(w, f, None) for w, f in neighbours], 3.0,
-            extrapolated_out, 8.0, 6.0, 4,
-            None, 0.20, False)
+def _normalise(wl, flx, windows, neighbours=()):
+    """Normalised flux, kept pixels and errors of an order with neighbours."""
+    orders = sorted([(wl, flx)] + list(neighbours), key=lambda o: o[0][0])
+    k = [o[0] is wl for o in orders].index(True)
+    errs = [np.full(len(w), 1.0) for w, _ in orders]
+    norm, keep = poly_normalization(
+        [w for w, _ in orders], [f for _, f in orders], errs=errs,
+        ignore_windows=windows)
+    return norm[k], keep[k], errs[k]
 
 
 def _fake_order(npix=64, ncol=200, centre=40.0, width=4.0):
@@ -38,7 +40,6 @@ def _fake_order(npix=64, ncol=200, centre=40.0, width=4.0):
     o.solution = [0.0, 0.0, 0.0, centre]          # cubic -> constant row
     o.pixel_x = np.arange(ncol, dtype=float)
     o.order_width = np.full(ncol, width)
-    o.generate_width_fcn()
     return o
 
 
@@ -48,8 +49,7 @@ def test_ignore_window_at_order_end_keeps_pixels_without_a_neighbour():
     flx = np.ones_like(wl) * 100.0
     flx[wl > 7590] *= 0.3                       # deep telluric absorption
 
-    _, _, _, keep, _ = normalize_single_order(
-        _norm_args(wl, flx, [(7590.0, 7660.0)]))
+    _, keep, _ = _normalise(wl, flx, [(7590.0, 7660.0)])
 
     # everything except the reddest `edge_width`, which is cut on purpose
     tail = (wl > 7598.0) & (wl < wl.max() - 1.5)
@@ -71,9 +71,8 @@ def test_ignore_window_at_order_end_drops_pixels_when_a_neighbour_covers_them():
     neighbour_wl = np.linspace(7560.0, 7700.0, 2000)
     neighbour_flx = np.ones_like(neighbour_wl) * 100.0
 
-    _, _, _, keep, _ = normalize_single_order(
-        _norm_args(wl, flx, [(7590.0, 7660.0)],
-                   neighbours=[(neighbour_wl, neighbour_flx)]))
+    _, keep, _ = _normalise(wl, flx, [(7590.0, 7660.0)],
+                            neighbours=[(neighbour_wl, neighbour_flx)])
 
     assert not keep[wl > 7600.0].any(), \
         "a covered, extrapolated tail should be left to the neighbouring order"
@@ -85,8 +84,7 @@ def test_interior_ignore_window_never_drops_anything():
     flx = np.ones_like(wl) * 100.0
     flx[(wl > 6555) & (wl < 6570)] *= 0.4
 
-    _, _, _, keep, _ = normalize_single_order(
-        _norm_args(wl, flx, [(6540.0, 6590.0)]))
+    _, keep, _ = _normalise(wl, flx, [(6540.0, 6590.0)])
 
     halpha = (wl > 6540.0) & (wl < 6590.0)
     assert keep[halpha].all(), "H-alpha was deleted from its own order"
@@ -96,12 +94,10 @@ def test_an_ignore_window_covering_a_whole_order_drops_it_instead_of_crashing():
     wl = np.linspace(3876.0, 3941.0, 2000)
     flx = np.ones_like(wl) * 100.0
 
-    i, norm, cont, keep, _ = normalize_single_order(
-        _norm_args(wl, flx, [(3860.0, 3960.0)]))
+    _, keep, err = _normalise(wl, flx, [(3860.0, 3960.0)])
 
     assert not keep.any()
-    # the errors are divided by it, so it still has to be safe
-    assert np.isfinite(cont).all() and (cont != 0).all()
+    assert np.isfinite(err).all()
 
 
 def test_extracted_variance_matches_analytic_sum_of_squared_weights():
@@ -112,7 +108,7 @@ def test_extracted_variance_matches_analytic_sum_of_squared_weights():
     raw = bias + rng.uniform(50.0, 5000.0, size=(ny, nx))
 
     o = _fake_order(ncol=nx)
-    var = o.extract_variance_along_order(raw, bias, gain, read_noise)
+    var = o.extract_variance(raw - bias, gain, read_noise)
 
     columns, y_pixels, weights = o.aperture(ny, nx)
     counts = raw[y_pixels, columns[:, None]] - bias[y_pixels, columns[:, None]]
@@ -140,16 +136,15 @@ def test_variance_uses_gain_and_read_noise():
     """Doubling the gain halves the photon term; the read-noise floor is set by
     read_noise/gain in ADU."""
     ny, nx = 60, 10
-    bias = np.zeros((ny, nx))
     bright = np.full((ny, nx), 10000.0)
     o = _fake_order(ncol=nx)
 
-    v1 = o.extract_variance_along_order(bright, bias, 1.0, 0.0).copy()
-    v2 = o.extract_variance_along_order(bright, bias, 2.0, 0.0).copy()
+    v1 = o.extract_variance(bright, 1.0, 0.0).copy()
+    v2 = o.extract_variance(bright, 2.0, 0.0).copy()
     assert np.allclose(v2, v1 / 2.0)
 
     dark = np.zeros((ny, nx))
-    floor = o.extract_variance_along_order(dark, bias, 2.0, 10.0)
+    floor = o.extract_variance(dark, 2.0, 10.0)
     _, _, weights = o.aperture(ny, nx)
     assert np.allclose(floor, (10.0 / 2.0) ** 2 * np.square(weights).sum(axis=1))
 
@@ -159,181 +154,85 @@ def test_variance_never_negative_below_bias():
     bias = np.full((ny, nx), 110.0)
     below = np.full((ny, nx), 50.0)          # reads under bias
     o = _fake_order(ncol=nx)
-    var = o.extract_variance_along_order(below, bias, 2.0, 10.0)
+    var = o.extract_variance(below - bias, 2.0, 10.0)
     assert (var > 0).all() and np.isfinite(var).all()
 
 
-def test_get_detector_noise_reads_header_and_falls_back(tmpdir=None):
-    from astropy.io import fits
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as d:
-        path = os.path.join(d, "frame.fit")
-        hdu = fits.PrimaryHDU(np.zeros((4, 4), dtype=np.int16))
-        hdu.header["GAIN"] = 2
-        hdu.header["READNOIS"] = 10
-        hdu.writeto(path)
-        assert get_detector_noise(path) == (2.0, 10.0)
-
-        path2 = os.path.join(d, "bare.fit")
-        fits.PrimaryHDU(np.zeros((4, 4), dtype=np.int16)).writeto(path2)
-        assert get_detector_noise(path2) == (1.0, 0.0)
-
-    # an array rather than a path: nothing to read, so the defaults stand
-    assert get_detector_noise(np.zeros((4, 4))) == (1.0, 0.0)
-
-
-def test_fit_dispersion_mask_lines_up_with_unsorted_input():
-    """`fit_dispersion` sorts internally; the mask it returns has to index the
-    caller's unsorted arrays."""
-    rng = np.random.default_rng(1)
-    x = np.arange(50, 2000, 40, dtype=float)
-    y = polynomial(x, 1e-9, -1e-6, 0.05, 4000.0)
-    yerr = np.full_like(x, 0.01)
-
-    # one obvious outlier, then shuffle so sorted != input order
-    y[7] += 5.0
-    perm = rng.permutation(len(x))
-    x, y, yerr = x[perm], y[perm], yerr[perm]
-    bad = int(np.where(perm == 7)[0][0])
-
-    out = fit_dispersion(x, y, yerr)
-    mask = out["mask_good"]
-    assert not mask[bad], "the clipped line is not the one that was rejected"
-    assert mask.sum() >= len(x) - 3
-
-
-def _synthetic_profile(ny, rows, amps):
-    p = np.zeros(ny)
-    for r, a in zip(rows, amps):
-        p += a * np.exp(-0.5 * ((np.arange(ny) - r) / 2.0) ** 2)
-    return p
-
-
-def test_trace_windows_locates_the_order_block_and_orients_on_the_flat():
-    ny = 2000
-    rows = np.arange(700, 1660, 20)
-    # one frame bright in the blue, one bright in the red
-    blue_amps = np.linspace(300, 20, len(rows))
-    red_amps = np.linspace(20, 300, len(rows))
-    profiles = [_synthetic_profile(ny, rows, blue_amps) + 1.0,
-                _synthetic_profile(ny, rows, red_amps) + 1.0]
-    # the flat is bright in the red, dark in the blue
-    flat = _synthetic_profile(ny, rows, np.linspace(5, 5000, len(rows)))
-
-    win, measured = trace_windows(profiles, flat_profile=flat)
-    assert measured
-    assert 650 < win["blue"][0] < 760, win
-    assert 1550 < win["red"][1] < 1700, win
-    assert win["blue"][1] < win["red"][0]
-    # the noise window must not sit on the orders
-    assert win["noise"][1] <= win["blue"][0]
-
-
-def test_trace_windows_flips_when_the_flat_is_bright_at_low_rows():
-    ny = 2000
-    rows = np.arange(700, 1660, 20)
-    profiles = [_synthetic_profile(ny, rows, np.full(len(rows), 100.0)) + 1.0]
-    flat = _synthetic_profile(ny, rows, np.linspace(5000, 5, len(rows)))
-
-    win, measured = trace_windows(profiles, flat_profile=flat)
-    assert measured
-    assert win["blue"][0] > win["red"][1], \
-        "with a red-bright flat at low rows the blue end is the high one"
-
-
-def test_trace_windows_falls_back_when_nothing_is_detectable():
-    flat_noise = [np.zeros(2000)]
-    win, measured = trace_windows(flat_noise)
-    assert not measured
-    assert win == FALLBACK_WINDOWS
-
-
-def _echo_payload(key):
-    """Pool worker: hand back what `shared()` sees for one key."""
-    value = shared(key)
-    if isinstance(value, np.ndarray):
-        return value.shape, value.dtype.str, float(np.sum(value))
-    return value
-
-
-def test_a_payload_survives_the_trip_through_shared_memory():
-    """Shapes, dtypes and nesting have to come back exactly as they went in.
-
-    Payloads go to the workers as raw bytes in a shared block now, not as a
-    pickle, so this is the round trip the whole pool rests on."""
-    payload = {"zerod": np.array(3.5),
-               "empty": np.zeros(0),
-               "f32": np.arange(6, dtype=np.float32).reshape(2, 3),
-               "bools": np.array([True, False]),
-               "nested": {"pairs": [(1, 2), np.arange(3)]},
-               "plain": "not an array"}
-    shm = tools._publish_segment(payload)
-    try:
-        back = tools._attach_segment(shm.name)
-        assert back["zerod"].shape == ()
-        assert back["empty"].shape == (0,)
-        assert back["f32"].dtype == np.float32
-        np.testing.assert_array_equal(back["f32"], payload["f32"])
-        np.testing.assert_array_equal(back["bools"], payload["bools"])
-        np.testing.assert_array_equal(back["nested"]["pairs"][1], np.arange(3))
-        assert back["nested"]["pairs"][0] == (1, 2)
-        assert back["plain"] == "not an array"
-        assert not back["f32"].flags.writeable   # the block is shared
-    finally:
-        tools._release_segments()
-        shm.close()
-        shm.unlink()
-
-
-def test_the_pool_sees_each_payload_and_not_the_one_before_it():
-    """The pool outlives a payload, so a stale block must not leak into it."""
+def test_parallel_map_keeps_the_order_and_needs_no_pool_for_one_worker():
     ncpu = tools.get_ncpu()
-    tools.set_ncpu(2)
     try:
-        with tools.shared_pool({"img": np.arange(10, dtype=float)}) as pool:
-            first = pool.map(_echo_payload, ["img"] * 3)
-        with tools.shared_pool({"img": np.arange(10, dtype=float) + 100}) as pool:
-            second = list(pool.imap(_echo_payload, ["img"] * 3))
-    finally:
-        tools.set_ncpu(ncpu)
-    assert first == [((10,), "<f8", 45.0)] * 3
-    assert second == [((10,), "<f8", 1045.0)] * 3
-
-
-def test_one_worker_runs_in_this_process_instead_of_opening_a_pool():
-    ncpu = tools.get_ncpu()
-    tools.set_ncpu(1)
-    try:
-        with tools.shared_pool({"img": np.arange(4, dtype=float)}) as pool:
-            assert list(pool.imap(_echo_payload, ["img"])) == [((4,), "<f8", 6.0)]
+        tools.set_ncpu(2)
+        assert tools.parallel_map(abs, range(-9, 0)) == list(range(9, 0, -1))
+        tools.set_ncpu(1)
+        # a lambda cannot be sent to another process
+        assert tools.parallel_map(lambda x: x + 1, [1, 2]) == [2, 3]
+        assert tools._POOL is None
     finally:
         tools.set_ncpu(ncpu)
 
 
-def test_shared_raises_on_a_missing_key_but_honours_an_explicit_default():
-    publish_shared({"present": 1})
-    assert shared("present") == 1
-    assert shared("absent", 42) == 42
-    try:
-        shared("absent")
-    except KeyError:
-        pass
-    else:
-        raise AssertionError("a missing key should raise without a default")
+def _crowded_order(wl, slope=0.2, share=1.2, seed=2):
+    """Continuum, and flux with lines on most pixels like a K giant's."""
+    x = np.linspace(-1, 1, len(wl))
+    cont = 100 * np.exp(slope * x - 0.1 * x ** 2)
+    rng = np.random.default_rng(seed)
+    depth = np.convolve(rng.exponential(1.0, len(wl))
+                        * (rng.random(len(wl)) < 0.12),
+                        np.exp(-0.5 * (np.arange(-6, 7) / 2.0) ** 2), "same")
+    return cont, cont * np.exp(-share * depth)
 
 
-def test_fit_continuum_survives_an_order_with_almost_no_points():
-    wl = np.linspace(4000.0, 4010.0, 4)
-    flx = np.array([1.0, 1.1, 0.9, 1.0])
-    cont = _fit_continuum(wl, flx, 3)
-    assert np.isfinite(cont(wl)).all()
+def test_continuum_runs_along_the_top_of_crowded_lines_at_any_noise():
+    wl = np.linspace(4400.0, 4465.0, 2000)
+    x = np.linspace(-1, 1, len(wl))
+    for seed in range(4):
+        cont, flux = _crowded_order(wl, seed=seed)
+        assert np.median(flux / cont) < 0.85
+        for sigma in (1.0, 5.0, 10.0, 20.0):
+            noisy = flux + np.random.default_rng(seed).normal(0, sigma,
+                                                              len(wl))
+            coef = fit_continuum(x, noisy, np.full(len(wl), sigma))[:-1]
+            fit = np.exp(np.polynomial.legendre.legval(x, coef))
+            assert np.abs(np.median(fit / cont) - 1) < 0.08, (seed, sigma)
+
+
+def test_continuum_of_a_line_free_order_is_its_mean():
+    x = np.linspace(-1, 1, 2000)
+    flux = 100 + np.random.default_rng(3).normal(0, 3, len(x))
+    flux[[300, 301, 1500]] = 5000                                 # cosmics
+    coef = fit_continuum(x, flux, np.full(len(x), 3.0))[:-1]
+    fit = np.exp(np.polynomial.legendre.legval(x, coef))
+    assert np.abs(fit / 100 - 1).max() < 0.01
+
+
+def test_photon_noise_does_not_pull_the_continuum_down():
+    waves = [np.linspace(a, a + 90, 2000) for a in 5000 + 70.0 * np.arange(6)]
+    rng = np.random.default_rng(5)
+    fluxes = [rng.poisson(12, 2000) + rng.normal(0, 2, 2000) for _ in waves]
+    errs = [np.sqrt(np.maximum(f, 0) + 4) for f in fluxes]
+    norm, keep = poly_normalization(waves, fluxes, errs=errs)
+    for n, k in zip(norm, keep):
+        assert abs(np.mean(n[k]) - 1) < 0.03
+
+
+def test_a_deep_band_beside_an_ignore_window_does_not_bend_the_continuum():
+    """The G band of cool stars, next to the H-gamma window."""
+    waves = [np.linspace(a, a + 68, 2000) for a in 4100 + 51.0 * np.arange(9)]
+    pairs = [_crowded_order(w, seed=k) for k, w in enumerate(waves)]
+    fluxes = [f.copy() for _, f in pairs]
+    k = 4                                                   # 4304-4372 A
+    fluxes[k][waves[k] < 4314] *= 0.4
+    norm, keep = poly_normalization(
+        waves, fluxes, errs=[np.full(2000, 2.0) for _ in waves],
+        ignore_windows=[(4320, 4355)])
+    used = pairs[k][0] * norm[k] / fluxes[k]
+    assert np.abs(used[keep[k]] - 1).max() < 0.12
 
 
 def test_normalize_marks_a_zero_continuum_instead_of_dividing_by_it():
     wl = np.linspace(4000.0, 4100.0, 500)
     flx = np.zeros_like(wl)
-    _, norm, _, keep, _ = normalize_single_order(_norm_args(wl, flx, []))
+    norm, keep, _ = _normalise(wl, flx, [])
     assert not np.isnan(norm[keep]).any(), \
         "pixels kept for the merge must have a usable normalisation"
 
@@ -379,6 +278,7 @@ def _order_block(n=2048, nm=50):
     x = np.linspace(-1, 1, n)
     for i, m in enumerate(range(40, 40 + nm)):
         o = SpectralOrder(i + 1)
+        o.order_number = m
         o.wl = (355900.0 - 2600.0 * x - 90.0 * x ** 2 + 0.5 * (m - 65) * x) / m
         o.wl_night = o.wl
         o.science = np.full(n, 2.0)
@@ -387,7 +287,6 @@ def _order_block(n=2048, nm=50):
         o.cal_pix = np.linspace(10, n - 10, 20)
         o.cal_wl = np.interp(o.cal_pix, np.arange(n) + 1.0, o.wl)
         o.cal_wl_fwhm = o.cal_wl / 30000.0
-        o.dispersion_ok = True
         out.append(o)
     return out
 
@@ -408,11 +307,11 @@ def test_order_outputs_keep_native_pixels_and_do_not_flat_field_twice():
 def test_order_outputs_divide_flux_and_error_by_the_blaze():
     from unittest.mock import patch
 
-    def fake(wls, flats, sciences, ids=None):
+    def fake(wls, flats, ids=None):
         assert [len(w) for w in wls] == [len(f) for f in flats]
         return [np.full(len(w), 0.5) for w in wls], ids
 
-    with patch("blaze_model.blazes_for_orders", fake):
+    with patch("echelle_reduction.blazes_for_orders", fake):
         d = order_outputs(_order_block(), max_wl=1e5)[0]
     assert np.allclose(d["flux"], 4.0) and np.allclose(d["error"], 0.4)
     assert d["blaze_correct"]
@@ -425,26 +324,40 @@ def test_order_outputs_apply_the_barycentric_shift():
     a = order_outputs(o, blaze_correct=False, max_wl=1e5)[0]
     b = order_outputs(o, blaze_correct=False, max_wl=1e5, vel_corr=30.0)[0]
     assert np.allclose(b["wl"], wlshift(a["wl"], 30.0))
+    assert np.allclose(b["wl"] / a["wl"], 1 + 30.0 / 299792.458, atol=1e-12,
+                       rtol=0)
 
 
-def test_repair_replaces_only_the_order_that_breaks_the_grating_relation():
-    from grating import repair_from_neighbours
+def test_order_files_hold_every_order_in_fits_and_ascii():
+    from astropy.io import fits
+    from template import order_tables, write_orders_ascii, write_orders_fits
 
     orders = _order_block()
-    truth = [o.wl.copy() for o in orders]
-    assert repair_from_neighbours(orders) == []
-
-    # 9 km/s off with a tilt, as a misidentified arc line set gives
-    x = np.linspace(-1, 1, len(truth[9]))
-    orders[9].wl = truth[9] * (1 + (9.0 + 6.0 * x) / 299792.458)
-    assert repair_from_neighbours(orders) == [10]
-    assert orders[9].wl_predicted
-    for o, t in zip(orders, truth):
-        assert np.max(np.abs(o.wl - t) / t) * 299792.458 < 0.05
+    s = {"orders": orders, "barycorr": 20.0,
+         "bjd": 2460000.5, "drift": 0.1, "arcs_interpolated": False,
+         "o2_shift": -0.2, "o2_err": 0.1, "o2_bands": 0}
+    tables = order_tables(s)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "a.fits")
+        write_orders_fits(path, tables, s, fits.Header({"OBJECT": "x"}))
+        write_orders_ascii(os.path.join(tmp, "a"), tables)
+        assert sorted(os.listdir(tmp)) == ["a", "a.fits"]
+        assert len(os.listdir(os.path.join(tmp, "a"))) == len(tables)
+        with fits.open(path) as hdul:
+            assert hdul[0].header["BARYCORR"] == 20.0
+            assert len(hdul) == hdul[0].header["NORDERS"] + 1 == len(tables) + 1
+            for d in tables:
+                hdu = hdul["ORDER_%02d" % d["m"]]
+                assert hdu.header["ORDER"] == d["m"]
+                assert np.array_equal(hdu.data["WAVE"], d["wl"])
+                text = np.loadtxt(os.path.join(tmp, "a",
+                                               "order_m%02d.dat" % d["m"]))
+                assert np.allclose(text[:, 0], d["wl"], atol=1e-6)
+                assert np.allclose(text[:, 1:3].T, [d["flux"], d["error"]])
 
 
 def test_bad_columns_are_found_but_lines_are_not():
-    from echelle_reduction import bad_columns
+    from merge import bad_columns
     rng = np.random.default_rng(3)
     x = np.arange(2000)
     flux = 1000 + rng.normal(0, 10, (30, 2000))
@@ -489,17 +402,14 @@ def _arc_row(m):
     return 1600.0 - 12.0 * (m - 45) - 0.1 * (m - 45) ** 2
 
 
-def _arc_seed(spoil=()):
-    """Reference tables; orders in `spoil` are misidentified by 100 km/s."""
-    from arc_solution import seed_from_tables
-    tables = {}
-    for m in range(45, 90):
-        x = np.linspace(60, 1980, 15)
-        wave = _arc_wave(x, m)
-        if m in spoil:
-            wave = wave * (1 + 100 / 299792.458)
-        tables[_arc_row(m)] = np.column_stack([x, wave, wave])
-    return seed_from_tables(tables)
+def _arc_seed():
+    from arc_solution import DEGREE, Seed, Surface
+    m, x = np.meshgrid(np.arange(45.0, 90), np.linspace(60, 1980, 15))
+    surface = Surface(2048, (45, 89), DEGREE).fit(
+        x.ravel(), m.ravel(), _arc_wave(x, m).ravel())
+    rows = _arc_row(np.arange(45.0, 90))
+    return Seed(surface, np.polyfit(rows - rows.mean(), np.arange(45, 90), 4),
+                rows.mean())
 
 
 def _arc_error(solution, truth):
@@ -510,7 +420,7 @@ def _arc_error(solution, truth):
 
 def test_global_arc_solution_follows_a_moved_spectrograph():
     from arc_solution import solve_arc
-    seed = _arc_seed(spoil=(52, 89))
+    seed = _arc_seed()
     for shift, tilt, dy in ((0, 0, 0), (17.3, 2.5, -30), (-21.0, -3.0, 26)):
         spectra, rows, truth, cat = _moved_arc(shift, tilt, dy)
         sol = solve_arc(spectra, rows, seed, cat)
@@ -541,19 +451,28 @@ def test_global_arc_solution_refuses_noise():
                   cat)
 
 
-def test_bundled_line_sets_agree_with_the_grating_relation():
-    from arc_solution import seed_from_tables
-    from calibrate import read_idcomp_dir
-    from grating import order_numbers
-    from paths import IDCOMP_SETS
-    for _, path in IDCOMP_SETS:
-        tables = read_idcomp_dir(path)
-        surface = seed_from_tables(tables).surface
-        m = order_numbers([np.polyval(np.polyfit(t[:, 0] - 1024, t[:, 2], 2), 0)
-                           for t in tables.values()])
-        for t, mm in zip(tables.values(), m):
-            v = (surface(t[:, 0], mm) - t[:, 2]) / t[:, 2] * 299792.458
-            assert np.sqrt(np.mean(v ** 2)) < 1.0, (path, mm)
+def test_bundled_seed_describes_an_echelle():
+    from arc_solution import load_seed
+    from paths import ARC_SEED
+    seed = load_seed(ARC_SEED)
+    x = np.arange(2048) + 1.0
+    for m in range(40, 94):
+        wave = seed.surface(x, m)
+        assert (np.diff(wave) < 0).all(), m
+        assert abs(m * wave[1024] - 355800) < 500, m
+    order = seed.order_at(np.arange(780, 1600))
+    assert (np.abs(np.diff(order)) > 0).all()
+    assert min(order) < 45 and max(order) > 85
+
+
+def test_merged_resolution_averages_the_orders_that_overlap():
+    orders = _order_block()[:3]
+    for o, res in zip(orders, (20000.0, 30000.0, 40000.0)):
+        o.cal_wl_fwhm = o.cal_wl / res
+    out = merge_resolution(np.linspace(orders[2].wl.min(), orders[0].wl.max(),
+                                       5000), orders)
+    assert np.isclose(out[0], 40000) and np.isclose(out[-1], 20000)
+    assert out.min() > 19999 and out.max() < 40001
 
 
 def test_unblended_lines_depend_on_the_resolution():
@@ -583,9 +502,9 @@ def test_saturated_peaks_are_left_out():
 
 
 def test_bundled_atlas_holds_the_brightest_lines():
-    from calibrate import load_thar_list
+    import pandas as pd
     from paths import THAR_ATLAS
-    atlas = load_thar_list(THAR_ATLAS)
+    atlas = pd.read_csv(THAR_ATLAS)
     wave = atlas["wave_air"].to_numpy()
     assert (np.diff(wave) >= 0).all()
     for line in (4426.001, 4806.020, 5587.026, 6416.307, 6965.431, 8264.522):
@@ -609,15 +528,20 @@ def _trace_frame(brightness, npix=2048, seed=4):
     return frame
 
 
-def _trace_order(i, k, offset=0.0, columns=(5, 2040)):
-    from orders import SpectralOrder
-    o = SpectralOrder(i)
-    o.pixel_x = np.linspace(*columns, 100)
-    o.pixel_y = _trace_row(o.pixel_x, k) + offset
-    o.order_width = np.full(100, 4.0)
-    o.pixel_mask_good = np.ones(100, bool)
-    o.solution = np.polyfit(o.pixel_x, o.pixel_y, 3)
-    return o
+def _trace(k, offset=0.0, columns=(5, 2040)):
+    x = np.linspace(*columns, 100)
+    return x, _trace_row(x, k) + offset, np.full(100, 4.0)
+
+
+def test_find_orders_follows_curved_orders():
+    frame = _trace_frame([200.0] * 26)
+    frame += np.random.default_rng(3).normal(100, 1, frame.shape)
+    out = find_orders(frame)
+    assert len(out) == 26
+    x = np.arange(20, 2030)
+    for k, o in enumerate(out):
+        assert np.abs(o.evaluate(x) - _trace_row(x, k)).max() < 0.3, k
+        assert np.abs(o.order_width - 4.0).max() < 0.6, k
 
 
 def test_trace_surface_fills_gaps_and_finds_faint_orders():
@@ -625,9 +549,9 @@ def test_trace_surface_fills_gaps_and_finds_faint_orders():
     # 32 orders with light; the last ones are faint and were not traced
     frame = _trace_frame([300.0] * 26 + [40, 30, 20, 15, 10, 8])
     found = [k for k in range(2, 27) if k not in (7, 15, 16)]
-    orders = [_trace_order(i, k) for i, k in enumerate(found)]
-    orders.append(_trace_order(90, 10.5))               # between two orders
-    orders[5] = _trace_order(5, found[5], offset=0.0, columns=(5, 600))
+    orders = [_trace(k) for k in found]
+    orders.append(_trace(10.5))               # between two orders
+    orders[5] = _trace(found[5], columns=(5, 600))
     out = regular_orders(orders, frame)
     assert len(out) == 32
     x = np.arange(20, 2030)
@@ -639,12 +563,12 @@ def test_trace_surface_fills_gaps_and_finds_faint_orders():
 def test_trace_surface_stops_where_the_light_does():
     from trace_surface import regular_orders
     frame = _trace_frame([0, 0, 0] + [200.0] * 22 + [0, 0, 0])
-    out = regular_orders([_trace_order(k, k) for k in range(3, 25)], frame)
+    out = regular_orders([_trace(k) for k in range(3, 25)], frame)
     assert len(out) == 22
 
 
 def test_arc_drift_recovers_a_known_shift_and_its_sign():
-    from calibrate import measure_arc_drift
+    from calibrate import measure_arc_drift, drift_velocity
 
     ny, nx = 400, 2048
     rng = np.random.default_rng(1)
@@ -664,20 +588,49 @@ def test_arc_drift_recovers_a_known_shift_and_its_sign():
 
     for k, o in enumerate(orders):
         o.solution = np.array([0.0, 0.0, 0.0, 30.0 * (k + 1)])
-        o.w_fcn = lambda c: np.full(len(c), 3.5)
+        o.pixel_x, o.order_width = np.arange(nx), np.full(nx, 3.5)
 
     base, late = frame(0.0), frame(0.3)
-    zero = np.zeros((ny, nx))
     times = [60000.0, 60000.001, 60000.4, 60000.401]
-    mjd, v = measure_arc_drift(orders, [base, base, late, late], times,
-                               zero, base)
+    drift = measure_arc_drift(orders, [base, base, late, late], times,
+                              base)
+    mjd = drift[0]
+    v = [np.median([drift_velocity(drift, t, o.wl) for o in orders])
+         for t in mjd]
     # the same wavelength lands 0.3 px further on
     kms = np.median([np.median(np.gradient(o.wl) / o.wl) for o in orders]) \
         * 299792.458
     assert len(mjd) == 2
     assert abs(v[0]) < 0.01
     assert abs(v[1] + 0.3 * kms) < 0.02
-    assert measure_arc_drift(orders, [base, late], times[:2], zero, base) is None
+    assert measure_arc_drift(orders, [base, late], times[:2], base) is None
+    # a block that no surface describes keeps only its median shift
+    coef = measure_arc_drift(orders, [base, base, late, late], times,
+                             base, max_scatter=-1)[1]
+    assert abs(coef[1, 0] - 0.3) < 0.02 and (coef[:, 1:] == 0).all()
+
+
+def test_drift_surface_follows_the_detector_and_the_time():
+    from calibrate import _drift_basis, _fit_drift, drift_velocity
+    rng = np.random.default_rng(4)
+    pix = np.tile([256.0, 768.0, 1280.0, 1792.0], 50)
+    wave = np.repeat(np.geomspace(3900, 9000, 50), 4)
+    true = np.array([0.2, -0.1, 0.05, 0.03, 0.08, -0.04])
+    v = _drift_basis(pix, wave, 2048) @ true + rng.normal(0, 0.02, 200)
+    v[::17] += 2.0
+    v[5] = np.nan
+    err = np.full(200, 0.02)
+    v[180:] += rng.normal(0, 0.5, 20)
+    err[180:] = 0.5
+    coef, scatter = _fit_drift(pix, wave, v, err, 2048)
+    assert np.abs(coef - true).max() < 0.02 and scatter < 0.04
+    drift = (np.array([1.0, 2.0]), np.array([np.zeros(6), coef]))
+    wl = np.linspace(6000, 6100, 2048)
+    late = drift_velocity(drift, 5.0, wl)
+    assert np.allclose(drift_velocity(drift, 1.5, wl), 0.5 * late)
+    assert np.ptp(late) > 0.05
+    few, _ = _fit_drift(pix[:20], wave[:20], v[:20], err[:20], 2048)
+    assert (few[1:] == 0).all()
 
 
 _IDCOMP_RECORD = """begin\tidentify tzc01 - Ap 1
@@ -687,438 +640,6 @@ _IDCOMP_RECORD = """begin\tidentify tzc01 - Ap 1
 %(rows)s\tfunction chebyshev
 \torder 4
 """
-
-
-def _idcomp_text(records):
-    out = []
-    for lo, hi, waves in records:
-        rows = "".join("\t%10.2f %s  %s   4.0 1 1 \n" % (100.0 * (i + 1), w, w)
-                       for i, w in enumerate(waves))
-        out.append(_IDCOMP_RECORD % dict(lo=lo, hi=hi, n=len(waves), rows=rows))
-    return "".join(out)
-
-
-def test_parse_idcomp_keeps_only_the_last_record():
-    import tempfile
-    text = _idcomp_text([(853.04, 861.27, ["4027.0091", "4024.8025"]),
-                         (853.04, 861.27, ["4027.0091", "4024.8025",
-                                           "4022.0674"])])
-    with tempfile.NamedTemporaryFile("w", suffix=".idcomp", delete=False) as fh:
-        fh.write(text)
-        path = fh.name
-    try:
-        aplow, aphigh, table = parse_idcomp(path)
-    finally:
-        os.unlink(path)
-    assert (aplow, aphigh) == (853.04, 861.27)
-    assert table.shape == (3, 6)
-
-
-def test_parse_idcomp_returns_an_empty_table_for_a_file_that_is_not_a_list():
-    import tempfile
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
-        fh.write("import glob\nprint('not an idcomp file')\n")
-        path = fh.name
-    try:
-        aplow, aphigh, table = parse_idcomp(path)
-    finally:
-        os.unlink(path)
-    assert aplow is None and aphigh is None
-    assert table.shape == (0, 6)
-
-
-_CENTRES = (
-    8678.625, 8473.728, 8276.686, 8088.606, 7908.878, 7736.961,
-    7572.368, 7414.629, 7262.925, 7118.081, 6978.527, 6844.344,
-    6715.224, 6590.885, 6471.071, 6355.534, 6244.051, 6136.411,
-    6032.424, 5931.901, 5834.675, 5740.584, 5649.480, 5561.226,
-    5475.686, 5392.738, 5312.268, 5234.176, 5158.323, 5084.651,
-    5013.056, 4943.447, 4875.747, 4809.876, 4745.763, 4683.339,
-    4622.534, 4563.289, 4505.544, 4449.244, 4394.334, 4340.763,
-    4288.482, 4237.446, 4187.612, 4138.933, 4091.377, 4044.897,
-    3999.462, 3955.223, 3911.616, 3869.126, 3827.221,
-)
-_DISPERSIONS = (
-    -0.083525, -0.068963, -0.067354, -0.065838, -0.064361, -0.062970,
-    -0.061621, -0.060339, -0.059886, -0.057920, -0.056778, -0.055689,
-    -0.054635, -0.053626, -0.052647, -0.051701, -0.050797, -0.049919,
-    -0.049069, -0.048256, -0.047461, -0.046695, -0.045955, -0.045233,
-    -0.044535, -0.043861, -0.043207, -0.042586, -0.041949, -0.041350,
-    -0.040769, -0.040196, -0.039642, -0.039103, -0.038582, -0.038072,
-    -0.037571, -0.037088, -0.036608, -0.036151, -0.035702, -0.035263,
-    -0.034834, -0.034412, -0.034000, -0.033602, -0.033219, -0.032845,
-    -0.032472, -0.031946, -0.031736, -0.031367, -0.030575,
-)
-#: m of the first entry above; the block runs 93 down to 41
-_M_REDDEST = 41.0
-
-
-class _Order:
-    """The three attributes `enforce_invariant` reads and writes."""
-
-    def __init__(self, oid, wl):
-        self.id = oid
-        self.wl = wl
-        self.dispersion_ok = True
-
-
-def _real_orders(skip=(), npix=2048):
-    """The reference block as orders, reddest first, `skip` left out."""
-    x = np.arange(npix, dtype=float) - npix / 2.0
-    curve = (x ** 2 - float(np.mean(x ** 2))) / npix ** 2
-    out = []
-    for i, (cen, disp) in enumerate(zip(_CENTRES, _DISPERSIONS)):
-        if i in skip:
-            continue
-        out.append(_Order(i, cen + disp * x + 4.0 * disp * curve))
-    return out
-
-
-def _centres(orders):
-    return np.array([float(np.median(o.wl)) for o in orders])
-
-
-def test_invariant_recovers_m_lambda_from_the_bundled_reference_list():
-    K = grating.invariant(_CENTRES)
-    # m*lambda = 355981 A on 20260829; the 2023 list sits within a few hundred
-    assert 355000 < K < 357000, K
-    m = K / np.asarray(_CENTRES)
-    assert np.max(np.abs(m - np.round(m))) < 0.05, \
-        "K/lambda has to land near an integer or no order can be placed"
-
-
-def test_invariant_is_unmoved_by_a_diverged_order():
-    """A cubic through a dozen seed lines can report a centre of 10^7 A."""
-    clean = grating.invariant(_CENTRES)
-    with_runaway = grating.invariant(list(_CENTRES) + [1.0e7])
-    assert abs(with_runaway - clean) / clean < 1e-6, \
-        "one diverged order moved the invariant"
-
-
-def test_invariant_is_unmoved_by_orders_missing_from_the_list():
-    """Unsolved orders are dropped before `enforce_invariant` sees them, so the
-    list arrives with holes in it."""
-    kept = [c for i, c in enumerate(_CENTRES) if i not in (7, 8, 20, 33, 34)]
-    assert abs(grating.invariant(kept) - grating.invariant(_CENTRES)) < 50.0
-
-
-def test_invariant_returns_nan_when_it_cannot_be_measured():
-    assert not np.isfinite(grating.invariant([5000.0, 5100.0]))       # too few
-    assert not np.isfinite(grating.invariant([1.0, 2.0, 3.0, 4.0]))   # not orders
-    assert not np.isfinite(grating.invariant([5000.0] * 10))          # no spacing
-
-
-def test_order_numbers_are_consecutive_on_the_bundled_reference_list():
-    m = grating.order_numbers(_CENTRES)
-    assert np.isfinite(m).all(), "every reference order has to be placed"
-    assert np.array_equal(m, np.arange(len(m)) + _M_REDDEST), \
-        "the reference block is m = 41 (reddest) up to 93 (bluest), unbroken"
-
-
-def test_order_numbers_survive_an_order_missing_from_the_middle():
-    """The gap regression."""
-    full = grating.order_numbers(_CENTRES)
-    gap_at = 25
-    kept = [c for i, c in enumerate(_CENTRES) if i != gap_at]
-    m = grating.order_numbers(kept)
-    expected = np.delete(full, gap_at)
-    assert np.array_equal(m, expected), \
-        "m shifted by %s past the gap" % np.unique(m - expected)
-
-
-def test_order_numbers_of_healthy_orders_are_unmoved_by_a_diverged_neighbour():
-    """The runaway regression."""
-    full = grating.order_numbers(_CENTRES)
-    hurt = list(_CENTRES)
-    hurt[10] = 1.0e7
-    m = grating.order_numbers(hurt)
-    healthy = np.arange(len(hurt)) != 10
-    assert np.array_equal(m[healthy], full[healthy]), \
-        "a diverged order moved its neighbours by %s" \
-        % np.unique(m[healthy] - full[healthy])
-
-
-def test_order_numbers_refuses_to_place_a_diverged_order():
-    """No integer is better than a wrong one:"""
-    hurt = list(_CENTRES)
-    hurt[10] = 1.0e7
-    hurt[20] = 0.5 * (_CENTRES[20] + _CENTRES[21])   # halfway to its neighbour
-    m = grating.order_numbers(hurt)
-    assert not np.isfinite(m[10]), "a 10^7 A centre was given an order number"
-    assert not np.isfinite(m[20]), \
-        "an order halfway between two orders was placed on one of them"
-
-
-def test_order_numbers_follow_the_input_order_not_the_sorted_one():
-    """The result indexes the caller's list, which is in detector order, not
-    wavelength order."""
-    rng = np.random.default_rng(3)
-    perm = rng.permutation(len(_CENTRES))
-    shuffled = np.asarray(_CENTRES)[perm]
-    m = grating.order_numbers(shuffled)
-    assert np.array_equal(m, grating.order_numbers(_CENTRES)[perm])
-
-
-def test_order_numbers_honours_the_valid_mask_for_the_scale():
-    """`valid` keeps an order from setting K."""
-    hurt = list(_CENTRES)
-    hurt[3] = 6.0e6
-    valid = np.ones(len(hurt), bool)
-    valid[3] = False
-    m = grating.order_numbers(hurt, valid=valid)
-    healthy = np.arange(len(hurt)) != 3
-    assert np.array_equal(m[healthy], grating.order_numbers(_CENTRES)[healthy])
-
-
-def test_order_numbers_returns_all_nan_on_degenerate_input():
-    for bad in ([], [np.nan] * 20, [0.0] * 20, [-5000.0] * 20):
-        m = grating.order_numbers(bad)
-        assert len(m) == len(bad)
-        assert not np.isfinite(m).any(), bad
-
-
-def test_fit_grating_recovers_a_quadratic_in_m_exactly():
-    m = np.arange(41.0, 94.0)
-    wc = (355981.0 + 0.5 * m - 0.002 * m ** 2) / m
-    disp = (-140.0 - 0.1 * m) / m ** 2
-    model = grating.fit_grating(m, wc, disp)
-    assert np.allclose(np.polyval(model["p_wl"], m), m * wc)
-    assert np.allclose(np.polyval(model["p_disp"], m), disp * m ** 2)
-    assert model["scatter_wl"] < 1e-6 and model["scatter_disp"] < 1e-6
-
-
-def test_fit_grating_scatter_tracks_the_noise_it_was_given():
-    """`scatter_wl` sets the tolerance every order is then judged against, so
-    it has to measure the spread of the orders rather than anything else."""
-    m = np.arange(41.0, 94.0)
-    rng = np.random.default_rng(5)
-    wc = 355981.0 / m
-    for sigma in (1.0, 10.0):
-        noisy = (355981.0 + rng.normal(0.0, sigma, m.size)) / m
-        got = grating.fit_grating(m, noisy, -140.0 / m ** 2)["scatter_wl"]
-        assert 0.4 * sigma < got < 2.5 * sigma, (sigma, got)
-    assert grating.fit_grating(m, wc, -140.0 / m ** 2)["scatter_wl"] < 1e-6
-
-
-def test_enforce_invariant_leaves_a_consistent_night_alone():
-    orders = _real_orders()
-    before = [o.wl.copy() for o in orders]
-    assert grating.enforce_invariant(orders) == 0
-    assert all(np.array_equal(o.wl, b) for o, b in zip(orders, before))
-    assert all(o.dispersion_ok for o in orders)
-
-
-def test_enforce_invariant_restores_a_stray_zero_point():
-    """The one thing the module is for:"""
-    orders = _real_orders()
-    stray = 20
-    truth = orders[stray].wl.copy()
-    orders[stray].wl = orders[stray].wl + 3.0
-
-    assert grating.enforce_invariant(orders) == 1
-    err = float(np.max(np.abs(orders[stray].wl - truth)))
-    assert err < 1.0, "the stray is still %.2f A out after the refit" % err
-
-
-def test_enforce_invariant_touches_only_the_stray():
-    """The regression that mattered:"""
-    orders = _real_orders()
-    orders[10].wl = orders[10].wl * 30.0
-    before = {o.id: o.wl.copy() for o in orders}
-
-    grating.enforce_invariant(orders)
-
-    rewritten = [o.id for o in orders if not np.array_equal(o.wl, before[o.id])]
-    assert rewritten == [], "healthy orders rewritten: %s" % rewritten
-
-
-def test_enforce_invariant_drops_a_diverged_order_instead_of_replacing_its_scale():
-    """Its centre is not one order's spacing from anything, so there is no
-    telling which order to restore it to."""
-    orders = _real_orders()
-    orders[10].wl = orders[10].wl * 30.0
-    before = orders[10].wl.copy()
-
-    grating.enforce_invariant(orders)
-
-    assert not orders[10].dispersion_ok, "a diverged order was left usable"
-    assert np.array_equal(orders[10].wl, before), \
-        "a diverged order was refit to a guessed position"
-    assert all(o.dispersion_ok for o in orders if o.id != 10)
-
-
-def test_enforce_invariant_flags_a_non_monotonic_order():
-    """A relation that folds inside the detector has the wrong shape, not the
-    wrong scale, so no rescaling repairs it."""
-    orders = _real_orders()
-    folded = 30
-    x = np.arange(len(orders[folded].wl), dtype=float)
-    disp = _DISPERSIONS[folded]
-    period = len(x) / 8.0
-    wobble = 2.0 * abs(disp) * period / (2 * np.pi)
-    orders[folded].wl = orders[folded].wl + wobble * np.sin(2 * np.pi * x / period)
-
-    grating.enforce_invariant(orders)
-
-    assert not orders[folded].dispersion_ok, "a folded order was left usable"
-    assert all(o.dispersion_ok for o in orders if o.id != folded)
-
-
-def _run_verbose(orders, **kw):
-    """`enforce_invariant`'s report, which is all the user sees of it."""
-    import contextlib
-    import io
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        n = grating.enforce_invariant(orders, verbose=True, **kw)
-    return n, buf.getvalue()
-
-
-def test_enforce_invariant_reports_a_consistent_night():
-    n, out = _run_verbose(_real_orders())
-    assert n == 0
-    assert "all 53 orders consistent" in out, out
-    assert "m*lambda = 3559" in out, out
-
-
-def test_enforce_invariant_reports_the_order_it_corrected():
-    orders = _real_orders()
-    orders[20].wl = orders[20].wl + 3.0
-    n, out = _run_verbose(orders)
-    assert n == 1
-    assert "order 20 off the grating relation" in out, out
-    assert "scale restored" in out, out
-    assert "consistent" not in out, "it claimed the night was clean anyway"
-
-
-def test_enforce_invariant_reports_an_order_it_could_not_place():
-    orders = _real_orders()
-    orders[10].wl = orders[10].wl * 30.0
-    n, out = _run_verbose(orders)
-    assert "order 10 cannot be placed" in out, out
-    assert "consistent" not in out, \
-        "an unplaceable order must not be reported as a clean night"
-
-
-def test_enforce_invariant_reports_a_non_monotonic_order():
-    orders = _real_orders()
-    x = np.arange(len(orders[30].wl), dtype=float)
-    period = len(x) / 8.0
-    wobble = 2.0 * abs(_DISPERSIONS[30]) * period / (2 * np.pi)
-    orders[30].wl = orders[30].wl + wobble * np.sin(2 * np.pi * x / period)
-    n, out = _run_verbose(orders)
-    assert "order 30 dispersion is not monotonic" in out, out
-
-
-def test_order_numbers_ignores_a_valid_mask_that_leaves_too_little():
-    """A mask that excludes almost everything cannot set the scale, so it is
-    dropped rather than obeyed into a meaningless answer."""
-    valid = np.zeros(len(_CENTRES), bool)
-    valid[:2] = True
-    m = grating.order_numbers(_CENTRES, valid=valid)
-    assert np.array_equal(m, grating.order_numbers(_CENTRES))
-
-
-def test_enforce_invariant_does_nothing_with_too_few_orders():
-    """Below `min_orders` there is nothing to measure the relation from, and a
-    handful of orders must not be talked into agreeing with each other."""
-    orders = _real_orders()[:6]
-    before = [o.wl.copy() for o in orders]
-    assert grating.enforce_invariant(orders) == 0
-    assert all(np.array_equal(o.wl, b) for o, b in zip(orders, before))
-
-
-def test_enforce_invariant_is_not_confused_by_a_gap_in_the_order_list():
-    """Unsolved orders never reach here, so holes are the normal case."""
-    orders = _real_orders(skip=(0, 17, 18, 40))
-    before = [o.wl.copy() for o in orders]
-    assert grating.enforce_invariant(orders) == 0
-    assert all(np.array_equal(o.wl, b) for o, b in zip(orders, before))
-    assert all(o.dispersion_ok for o in orders)
-
-
-def _synthetic_arc(line_px, npix=2048, sigma=1.6):
-    """An arc with a Gaussian line at each position, on a low pedestal."""
-    x = np.arange(npix) + 1.0
-    arc = np.full(npix, 0.02)
-    for c in line_px:
-        arc += np.exp(-0.5 * ((x - c) / sigma) ** 2)
-    return arc
-
-
-def test_idcomp_set_is_chosen_by_the_night_and_not_by_the_default():
-    assert select_idcomp_dir("2024-09-01").endswith("idcomp_2307")
-    assert select_idcomp_dir("2025-09-03").endswith("idcomp_2307")
-    assert select_idcomp_dir("2026-08-29").endswith("idcomp_2026")
-    # a full timestamp works as well as a bare date
-    assert select_idcomp_dir("2026-08-29T22:19:09").endswith("idcomp_2026")
-    # and the boundary is where it says it is
-    assert select_idcomp_dir("2025-12-31").endswith("idcomp_2307")
-    assert select_idcomp_dir("2026-01-01").endswith("idcomp_2026")
-
-
-def test_dispersion_shift_recovers_a_drift_larger_than_the_fit_window():
-    rng = np.random.default_rng(0)
-    true_px = np.sort(rng.uniform(60, 1990, 22))
-    arc = _synthetic_arc(true_px)
-    seeds = true_px - 14.0
-    shift, residual, quality = solve_dispersion_shift(seeds, arc)
-    assert abs(shift - 14.0) < 0.3
-    assert residual < 0.5
-    assert quality > 2
-
-
-def test_dispersion_shift_is_zero_when_the_seeds_already_match():
-    rng = np.random.default_rng(1)
-    true_px = np.sort(rng.uniform(60, 1990, 22))
-    arc = _synthetic_arc(true_px)
-    shift, residual, _ = solve_dispersion_shift(true_px, arc)
-    assert abs(shift) < 0.2
-    assert residual < 0.5
-
-
-def test_dispersion_shift_gives_up_rather_than_guessing():
-    # too few seeds to place anything: return no shift, not a random one
-    arc = _synthetic_arc([100.0, 400.0, 900.0])
-    shift, residual, _ = solve_dispersion_shift(np.array([90.0, 390.0]), arc)
-    assert shift == 0.0
-    assert np.isnan(residual)
-
-
-class _FakeOrder:
-    def __init__(self, comparison, pixel_y_cen):
-        self.comparison = comparison
-        self.pixel_y_cen = pixel_y_cen
-        self.id = int(pixel_y_cen)
-
-
-def test_dispersion_shifts_replace_an_order_that_disagrees_with_the_detector():
-    rng = np.random.default_rng(2)
-    orders, linelists, avg_aps, pairs = [], {}, [], []
-    for i in range(8):
-        true_px = np.sort(rng.uniform(60, 1990, 20))
-        drift = 10.0 + 0.5 * i                     # a smooth trend
-        arc = _synthetic_arc(true_px)
-        orders.append(_FakeOrder(arc, 800.0 + 15.0 * i))
-        table = np.zeros((len(true_px), 6))
-        table[:, 0] = true_px - drift
-        avg_aps.append(800.0 + 15.0 * i)
-        linelists[avg_aps[i]] = table
-        pairs.append((i, i))
-    shifts = solve_dispersion_shifts(pairs, orders, linelists,
-                                     np.array(avg_aps))
-    assert len(shifts) == 8
-    for i in range(8):
-        assert abs(shifts[i] - (10.0 + 0.5 * i)) < 0.4
-
-
-def test_dispersion_shifts_returns_nothing_when_no_order_is_measurable():
-    orders = [_FakeOrder(np.full(2048, 0.02), 900.0)]
-    table = np.zeros((3, 6))
-    table[:, 0] = [100.0, 400.0, 900.0]
-    shifts = solve_dispersion_shifts([(0, 0)], orders, {900.0: table},
-                                     np.array([900.0]))
-    assert shifts == {}
 
 
 # --------------------------------------------------------------------------
@@ -1138,7 +659,7 @@ def _blaze_orders(nord=8, npix=600):
 
 def test_residual_continuum_is_supplied_for_bright_flat_orders():
     wls, flats, sci, ids = _blaze_orders()
-    out, applied = blazes_for_orders(wls, flats, sci, ids=ids)
+    out, applied = blazes_for_orders(wls, flats, ids=ids)
     assert applied
     for b in out:
         if b is None:
@@ -1148,9 +669,17 @@ def test_residual_continuum_is_supplied_for_bright_flat_orders():
         assert 0.5 < good.min() and good.max() < 1.5
 
 
+def test_faint_flat_orders_get_the_whole_blaze():
+    wls, flats, _, ids = _blaze_orders()
+    x = 355800.0 / 93 * np.linspace(0.994, 1.006, 600)
+    out, _ = blazes_for_orders(wls + [x], flats + [np.full(600, 1.0)],
+                               ids=ids + [99])
+    assert np.nanmin(out[-1]) < 0.7
+
+
 def test_residual_false_restores_the_old_faint_flat_only_behaviour():
     wls, flats, sci, ids = _blaze_orders()
-    _, applied = blazes_for_orders(wls, flats, sci, ids=ids, residual=False)
+    _, applied = blazes_for_orders(wls, flats, ids=ids, residual=False)
     assert applied == []
 
 
@@ -1193,36 +722,24 @@ if __name__ == "__main__":
     sys.exit(_main())
 
 
-def test_resample_variance_matches_the_overlap_weights_of_the_flux_rebin():
-    """Variance under a rebin is sum(a^2 var), not sum(a var)."""
-    wave_in = np.linspace(5000.0, 5100.0, 2000)
-    wave_out = np.linspace(5005.0, 5095.0, 1300)
+def test_rebin_weights_flux_and_variance_by_the_overlap():
+    """Flux is sum(a flux), variance is sum(a^2 var), not sum(a var)."""
     rng = np.random.default_rng(3)
-    var_in = rng.uniform(0.5, 2.0, len(wave_in))
-
-    got = resample_variance(wave_out, wave_in, var_in)
-
-    ein, eout = _bin_edges(wave_in), _bin_edges(wave_out)
-    for k in (0, 17, 650, len(wave_out) - 1):
-        overlap = np.clip(np.minimum(ein[1:], eout[k + 1])
-                          - np.maximum(ein[:-1], eout[k]), 0.0, None)
-        a = overlap / overlap.sum()
-        assert np.isclose(got[k], np.sum(np.square(a) * var_in))
-
-
-def test_resampling_sigma_as_a_flux_overstates_the_error():
-    """Pushing sigma through the flux resampler overestimates it."""
     wave_in = np.linspace(5000.0, 5100.0, 2000)
-    wave_out = np.linspace(5005.0, 5095.0, 1300)
-    sigma_in = np.full(len(wave_in), 1.0)
-
-    as_flux = resample(wave_out, wave_in, sigma_in, fill=0.0)
-    as_variance = np.sqrt(resample_variance(wave_out, wave_in,
-                                            np.square(sigma_in)))
-
-    mid = slice(20, -20)
-    assert np.allclose(as_flux[mid], 1.0, atol=1e-6)
-    assert np.median(as_flux[mid] / as_variance[mid]) > 1.2
+    flux, var = rng.uniform(0.5, 2.0, (2, len(wave_in)))
+    for nout in (700, 1300, 5000):
+        wave_out = np.linspace(4999.0, 5095.0, nout)
+        out, var_out = rebin(wave_out, wave_in, flux, var)
+        ein, eout = _bin_edges(wave_in), _bin_edges(wave_out)
+        for k in range(0, nout, 97):
+            if eout[k] < ein[0]:
+                assert out[k] == 0 and np.isinf(var_out[k])
+                continue
+            a = np.clip(np.minimum(ein[1:], eout[k + 1])
+                        - np.maximum(ein[:-1], eout[k]), 0.0, None)
+            a = a / a.sum()
+            assert np.isclose(out[k], np.sum(a * flux))
+            assert np.isclose(var_out[k], np.sum(np.square(a) * var))
 
 
 def test_measure_detector_noise_recovers_a_known_gain(tmp_path=None):
@@ -1240,152 +757,347 @@ def test_measure_detector_noise_recovers_a_known_gain(tmp_path=None):
     biases = [500.0 + rng.normal(0.0, read_adu, shape) for _ in range(2)]
     flats = [frame(1), frame(2)]
 
-    g, rn = measure_detector_noise(flats, biases, gain_hdr=2.0,
-                                   read_noise_hdr=10.0)
+    g, rn = measure_detector_noise(flats, biases)
 
     assert abs(g - gain) < 0.1 * gain
     assert abs(rn / g - read_adu) < 0.3 * read_adu
 
 
-def test_measure_detector_noise_falls_back_to_the_header():
-    assert measure_detector_noise([np.zeros((4, 4))], None, gain_hdr=2.0,
-                                  read_noise_hdr=10.0) == (2.0, 10.0)
+def _order_image(shift=0.0, level=20000.0, tilt=0.0, shape=(600, 400)):
+    """Curved orders on a dark background, moved by `shift` rows."""
+    y, x = np.mgrid[:shape[0], :shape[1]].astype(float)
+    row = y - shift - 6 * ((x - 200) / 200) ** 2
+    phase = (row + 8) % 16 - 8
+    height = level * (0.2 + 0.8 * row / shape[0]) * (1 + tilt * y / shape[0])
+    return np.clip(height, 0, None) * np.exp(-0.5 * (phase / 2.0) ** 2)
+
+
+def _exposure(image, seed, gain=1.4, read_adu=2.1, bias=110.0):
+    r = np.random.default_rng(seed)
+    return (bias + r.normal(0, read_adu, image.shape)
+            + r.poisson(image * gain) / gain)
+
+
+def test_gain_survives_flats_that_move_between_exposures():
+    biases = [_exposure(np.zeros((600, 400)), k) for k in (1, 2)]
+    flats = [_exposure(_order_image(d), 10 + k)
+             for k, d in enumerate((-0.9, -0.6, -0.4, -0.3))]
+    gain, read_noise = measure_detector_noise(flats, biases)
+    assert abs(gain - 1.4) < 0.1
+    assert abs(read_noise - 1.4 * 2.1) < 0.3
+
+
+def test_profile_shift_recovers_a_shift_and_its_sign():
+    ref = cross_profile(_order_image())
+    for d in (-1.6, 0.3, 2.2):
+        assert abs(profile_shift(cross_profile(_order_image(d)), ref) - d) < 0.1
+
+
+def test_displaced_flats_are_flagged_only_if_enough_others_remain():
+    star = [cross_profile(_order_image(-FLAT_OFFSET, tilt=2.0))] * 2
+    flats = [cross_profile(_order_image(d)) for d in (0, 0.1, 0, -1.5, -1.8)]
+    off, offset = displaced(flats, star)
+    assert off.tolist() == [False, False, False, True, True]
+    assert abs(offset[3] + 1.5) < 0.15
+    assert not displaced(flats[1:], star)[0].any()
+    assert not displaced(flats, [])[0].any()
+
+
+def test_clean_biases_removes_a_cosmic_and_nothing_else():
+    biases = [np.round(_exposure(np.zeros((100, 100)), k)).astype(np.uint16)
+              for k in range(5)]
+    hit = [b.copy() for b in biases]
+    hit[2][40, 50] = 3000
+    out = clean_biases(hit)
+    assert out[2][40, 50] < 125
+    out[2][40, 50] = biases[2][40, 50]
+    assert all((a == b).all() for a, b in zip(out, biases))
+
+
+def test_load_night_leaves_out_the_unusable_files():
+    from astropy.io import fits
+    good = np.full((600, 400), 110, np.uint16)
+    with tempfile.TemporaryDirectory() as d:
+        def write(name, kind, data):
+            fits.PrimaryHDU(data, fits.Header({"OBJECT": kind})).writeto(
+                os.path.join(d, name))
+        write("a1.fit", "zero", good)
+        write("a2.fit", "zero", good)
+        write("b1.fit", "flat", np.round(_order_image() + 110).astype(np.uint16))
+        write("b2.fit", "flat", np.full((600, 400), 65535, np.uint16))
+        write("c1.fit", "HD 1", np.round(_order_image() + 110).astype(np.uint16))
+        write("c2.fit", "HD 2", np.ones(1000, np.float32))
+        with open(os.path.join(d, "a2.fit"), "r+b") as fh:
+            fh.truncate(100000)
+        night = load_night(d, verbose=False)
+    assert [f[0] for f in night["zero"]] == ["a1.fit"]
+    assert [f[0] for f in night["flat"]] == ["b1.fit"]
+    assert [f[0] for f in night["science"]] == ["c1.fit"]
+    assert dict(night["rejected"]) == {
+        "a2.fit": "truncated or unreadable", "b2.fit": "saturated",
+        "c2.fit": "not a 2-D image"}
+
+
+def test_saturated_science_pixels_are_left_out_of_the_orders():
+    o = _fake_order()
+    image = np.full((64, 200), 1000.0)
+    image[40, 77] = 65535
+    assert np.flatnonzero(o.saturated_columns(image)).tolist() == [77]
+
+
+def test_detector_noise_has_defaults_for_a_night_without_pairs():
+    assert measure_detector_noise([np.zeros((4, 4))], []) == (GAIN, READ_NOISE)
+
+
+def _science_order(counts, divisor=10000.0, pattern=0.0, gain=1.4):
+    """An order that is `counts` bright, without read noise."""
+    o = _fake_order(ncol=len(counts))
+    o.divisor, o.pattern = np.full(len(counts), divisor), pattern
+    image = np.tile(counts, (64, 1))
+    o.set_science(image, image, np.zeros(len(counts), bool), gain, 0.0)
+    return o
 
 
 def test_science_error_scales_as_sqrt_flux_not_as_a_flat_continuum_level():
     """A line core must be quoted a smaller absolute error than the
     continuum beside it."""
-    n = 400
-    o = SpectralOrder(1)
-    flat = np.full(n, 10000.0)
-    profile = np.ones(n)
-    profile[180:220] = 0.4                       # an absorption line
-    counts = 5000.0 * profile
-    o.flat = flat.copy()
-    o.bias = np.zeros(n)
-    o.science = counts.copy()
-    o.science_var = counts / 1.4                 # pure photon noise, gain 1.4
-    o.apply_corrections(fixed_pattern=0.0)
-
-    core, cont = slice(190, 210), slice(300, 380)
-    ratio = np.median(o.science_err[core]) / np.median(o.science_err[cont])
-    assert abs(ratio - np.sqrt(0.4)) < 0.02, \
-        "quoted error should fall as sqrt(flux) into the line, got %.3f" % ratio
-
-
-def _flat_order(n=400, flat_level=1000.0, science=2000.0, flat_var=None,
-                pattern=None):
-    o = SpectralOrder(1)
-    flat = np.full(n, flat_level)
-    if pattern is not None:
-        flat = flat * pattern
-    o.flat = flat
-    o.bias = np.zeros(n)
-    o.science = np.full(n, science) * (1.0 if pattern is None else pattern)
-    o.science_var = np.zeros(n)                  # isolate the pattern term
-    o.flat_var = None if flat_var is None else np.full(n, flat_var)
-    return o
+    counts = np.full(400, 5000.0)
+    counts[180:220] *= 0.4                       # an absorption line
+    o = _science_order(counts)
+    assert np.isclose(o.science_err[200] / o.science_err[300], np.sqrt(0.4))
 
 
 def test_fixed_pattern_term_is_proportional_to_the_flux():
-    """With no pixel flat to divide by, the whole pattern is an error."""
-    o = _flat_order()
-    o.apply_corrections(fixed_pattern=0.01, pixel_flat=False)
-
-    assert np.allclose(o.science_err, 0.01 * 2.0)
+    o = _science_order(np.linspace(1e3, 1e4, 400), pattern=0.01, gain=1e12)
+    assert np.allclose(o.science_err, 0.01 * o.science)
 
 
-def test_pixel_flat_divides_the_response_out_when_the_flat_is_noiseless():
-    """A perfect pixel flat removes the pattern from flux and error."""
-    rng = np.random.default_rng(5)
-    pattern = 1.0 + rng.normal(0.0, 0.01, 400)
-    o = _flat_order(flat_var=1e-12, pattern=pattern)
-    o.apply_corrections(fixed_pattern=0.01, pixel_flat=True)
-
-    assert np.allclose(o.science, 2.0, rtol=1e-4), \
-        "the pattern should divide out of the flux"
-    assert np.median(o.science_err) < 0.01 * 0.01 * 2.0
+def test_flat_without_halves_leaves_the_whole_pattern_as_an_error():
+    flat = np.full(400, 1000.0)
+    smooth, divisor, pattern = flat_field(flat)
+    assert np.allclose(divisor, 1000.0) and np.array_equal(smooth, divisor)
+    assert pattern == FIXED_PATTERN
 
 
-def test_pixel_flat_turns_itself_off_when_the_flat_is_too_faint():
-    """A flat whose noise swamps the response is left smoothed."""
-    rng = np.random.default_rng(6)
-    pattern = 1.0 + rng.normal(0.0, 0.01, 400)
-    # flat noise 20x the response it is meant to measure
-    o = _flat_order(flat_var=(0.2 * 1000.0) ** 2, pattern=pattern)
-    o.apply_corrections(fixed_pattern=0.01, pixel_flat=True)
-
-    assert np.max(np.abs(o.pixel_flat_weight)) < 0.01
-    assert abs(np.median(o.science_err) / (0.01 * 2.0) - 1.0) < 0.05
-
-
-def test_pixel_flat_shrinkage_never_makes_the_error_worse():
-    """The shrunk estimator beats both extremes at every flat brightness."""
-    p = 0.01
-    for rel in (0.001, 0.003, 0.01, 0.03, 0.1, 1.0):
-        o = _flat_order(flat_var=(rel * 1000.0) ** 2)
-        o.apply_corrections(fixed_pattern=p, pixel_flat=True)
-        got = float(np.median(o.science_err)) / 2.0
-        expected = p * rel / np.sqrt(p ** 2 + rel ** 2)
-        assert abs(got - expected) < 0.05 * expected
-        assert got <= p * 1.001
-
-
-def _halved_order(n=2000, level=8000.0, pattern_amp=0.002, flat_noise=0.001,
-                  seed=0):
-    """An order whose flat carries a known response through known noise."""
+def _half_flats(n=2000, level=8000.0, pattern_amp=0.002, flat_noise=0.001,
+                seed=0):
+    """Two half flats with a common response and separate noise."""
     rng = np.random.default_rng(seed)
     resp = 1.0 + rng.normal(0.0, pattern_amp, n)
-    o = SpectralOrder(1)
-    o.bias = np.zeros(n)
     # each half is its own average of exposures, so its noise is independent
-    o.flat_half1 = level * resp * (1 + rng.normal(0, flat_noise * np.sqrt(2), n))
-    o.flat_half2 = level * resp * (1 + rng.normal(0, flat_noise * np.sqrt(2), n))
-    o.flat = 0.5 * (o.flat_half1 + o.flat_half2)
-    o.science = np.full(n, 2.0) * o.flat
-    o.science_var = np.zeros(n)
-    return o, resp
+    return [level * resp * (1 + rng.normal(0, flat_noise * np.sqrt(2), n))
+            for _ in range(2)], resp
+
+
+def test_faint_flat_is_smoothed_further_than_a_bright_one():
+    noise = np.random.default_rng(4).normal(0, 1.0, 2000)
+    for level in (3.0, 3000.0):
+        smooth = flat_field(level + noise)[0]
+        assert np.std(smooth) / level < 0.05, level
 
 
 def test_half_flat_covariance_recovers_the_response_and_the_noise():
     """Covariance is the response, scatter is response plus noise."""
-    o, _ = _halved_order(pattern_amp=0.004, flat_noise=0.002)
-    p, sigma = o._pattern_and_noise(np.asarray(o.flat, float), 25, 0.0026)
-
+    halves, _ = _half_flats(pattern_amp=0.004, flat_noise=0.002)
+    p, sigma = pixel_response(*halves)
     assert abs(p - 0.004) < 0.25 * 0.004
     assert abs(sigma - 0.002) < 0.25 * 0.002
 
 
 def test_half_flat_covariance_reports_nothing_when_there_is_nothing():
     """A flat with no response at all must not manufacture one out of noise."""
-    o, _ = _halved_order(pattern_amp=0.0, flat_noise=0.02, seed=4)
-    p, sigma = o._pattern_and_noise(np.asarray(o.flat, float), 25, 0.0026)
-
+    halves, _ = _half_flats(pattern_amp=0.0, flat_noise=0.02, seed=4)
+    p, sigma = pixel_response(*halves)
     assert p == 0.0, "found a %.4f response in a flat that has none" % p
     assert abs(sigma - 0.02) < 0.25 * 0.02
 
 
 def test_pixel_flat_removes_the_response_it_can_measure():
     """A well-measured response comes out of the flux and the error."""
-    o, resp = _halved_order(pattern_amp=0.004, flat_noise=0.0005, seed=1)
-    o.apply_corrections(fixed_pattern=0.0026, pixel_flat=True)
-
-    assert o.pixel_flat_weight > 0.9
-    left = np.std(o.science / 2.0 - 1.0)
+    halves, resp = _half_flats(pattern_amp=0.004, flat_noise=0.0005, seed=1)
+    _, divisor, pattern = flat_field(np.mean(halves, axis=0), halves)
+    left = np.std(8000.0 * resp / divisor)
     assert left < 0.3 * 0.004, "the response is still in the flux (%.5f)" % left
-    assert np.median(o.science_err) / 2.0 < 0.4 * 0.004
+    assert pattern < 0.4 * 0.004
+
+
+def test_pixel_flat_error_is_never_worse_than_no_pixel_flat():
+    for noise in (0.0005, 0.002, 0.005, 0.02, 0.1):
+        halves, _ = _half_flats(pattern_amp=0.004, flat_noise=noise, seed=3)
+        p, s = pixel_response(*halves)
+        pattern = flat_field(np.mean(halves, axis=0), halves)[2]
+        assert pattern <= max(p, FIXED_PATTERN) * 1.001, noise
 
 
 def test_pixel_flat_leaves_a_flat_it_cannot_measure_alone():
     """A flat too noisy to see its own response must not be divided by."""
-    from scipy.ndimage import median_filter
-    o, _ = _halved_order(pattern_amp=0.002, flat_noise=0.05, seed=2)
-    o.apply_corrections(fixed_pattern=0.0026, pixel_flat=True)
-    smoothed = o.flat.copy()                      # what it divided by
+    halves, _ = _half_flats(pattern_amp=0.002, flat_noise=0.05, seed=2)
+    flat = np.mean(halves, axis=0)
+    smooth, divisor, pattern = flat_field(flat, halves)
+    assert np.allclose(divisor, smooth, rtol=5e-3)
+    assert np.array_equal(smooth, flat_field(flat)[0])
+    assert abs(pattern - FIXED_PATTERN) < 0.2 * FIXED_PATTERN
 
-    assert o.pixel_flat_weight < 0.05
-    o2, _ = _halved_order(pattern_amp=0.002, flat_noise=0.05, seed=2)
-    o2.apply_corrections(fixed_pattern=0.0026, pixel_flat=False)
-    assert np.allclose(o.science, o2.science, rtol=1e-6)
-    assert np.allclose(smoothed, o2.flat)
-    assert abs(np.median(o.science_err) / 2.0 - 0.0026) < 0.2 * 0.0026
+
+class _Curve:
+    solution = (0,)
+
+    def __init__(self, row):
+        self.row = row
+
+    def evaluate(self, x):
+        return self.row + 15 * ((np.asarray(x, dtype=float) - 200) / 200) ** 2
+
+
+def _o2_orders(velocity, snr, seed=1):
+    """Two orders holding the O2 bands, on a scale that is off by `velocity`."""
+    from scipy.ndimage import gaussian_filter1d
+    from tellurics import STEP, optical_depth
+
+    rng = np.random.default_rng(seed)
+    out = []
+    for band, lo, hi in (("B", 6785, 6895), ("A", 7507, 7628)):
+        grid, tau = optical_depth(band)
+        model = gaussian_filter1d(np.exp(-1.4 * tau), 9 / 2.3548 / STEP)
+        true = np.linspace(lo, hi, 1965)
+        flux = np.interp(true, grid, model) * (1 + 0.1 * np.sin(true / 60))
+        out.append((true * (1 + velocity / 299792.458),
+                    flux + rng.normal(0, 1 / snr, len(true)),
+                    np.full(len(true), 1 / snr)))
+    return out
+
+
+def test_o2_bands_recover_a_shift_and_its_sign():
+    from tellurics import zero_point
+
+    for true in (-1.5, 0.3):
+        _, _, bands = zero_point(_o2_orders(true, 100))
+        assert sorted(b[0] for b in bands) == ["A", "B"]
+        assert all(abs(v - true) < 0.08 for _, v, _ in bands)
+    low, high = (zero_point(_o2_orders(v, 100))[0] for v in (-0.4, 0.0))
+    assert low < -0.3 and high > -0.1
+
+
+def test_o2_zero_point_falls_back_to_the_typical_offset():
+    from tellurics import PRIOR, PRIOR_SIGMA, zero_point
+
+    assert np.allclose(zero_point([])[:2], (PRIOR, PRIOR_SIGMA))
+    for seed in range(10):
+        v, err, _ = zero_point(_o2_orders(0.0, 1.5, seed))
+        assert abs(v - PRIOR) < 0.2 and err <= PRIOR_SIGMA
+
+
+def test_order_wings_stay_out_of_the_scattered_light():
+    y, _ = np.mgrid[:500, :400].astype(float)
+    x = np.arange(400)
+    orders = [_Curve(r) for r in np.arange(60, 440, 10.3)]
+    light = sum(3000 * np.exp(-0.5 * ((y - o.evaluate(x)) / 1.6) ** 2)
+                for o in orders)
+    clean = remove_background(20 + light, orders)
+    left = (clean - light)[100:400, 50:-50]
+    assert abs(left.mean()) < 0.01 * 3000
+
+
+def test_scattered_light_model_does_not_depend_on_the_noise():
+    y, x = np.mgrid[:500, :400].astype(float)
+    orders = [_Curve(r) for r in range(60, 440, 16)]
+    halo = 8 + 4 * np.exp(-0.5 * ((y - 250) / 150) ** 2)
+    light = sum(3 * np.exp(-0.5 * ((y - o.evaluate(x)) / 1.3) ** 2)
+                for o in orders)
+    noise = np.random.default_rng(4).normal(0, 1, halo.shape)
+    for nframes in (1, 3, 10):
+        sigma = 3 / nframes ** 0.5
+        clean = remove_background(halo + light + noise * sigma, orders)
+        left = (clean - light)[80:420, 30:-30]
+        assert abs(left.mean()) < 0.15 * sigma
+
+
+def _lit_order(spectrum, noise=3.0, line=None):
+    """Image of one order at row 40, 4 pixels wide, with a tilted `line`."""
+    rng = np.random.default_rng(4)
+    ncol = len(spectrum)
+    y, x = np.mgrid[:64, :ncol]
+    image = np.asarray(spectrum) * np.exp(-0.5 * ((y - 40) / 1.7) ** 2)
+    if line:
+        at, peak = line
+        image += peak * np.exp(-0.5 * ((x - at - 0.5 * (y - 40)) / 1.3) ** 2
+                               - 0.5 * ((y - 40) / 1.7) ** 2)
+    image = rng.poisson(image).astype(float)
+    return image + rng.normal(0, noise, image.shape)
+
+
+def test_cosmic_rays_are_found_on_and_beside_an_order():
+    image = _lit_order(np.full(200, 500.0))
+    hits = [(40, 60), (42, 100), (10, 150)]
+    for at in hits:
+        image[at] += 1500
+    mask = find_cosmics(image, 1.0, 3.0)
+    assert all(mask[at] for at in hits)
+    assert mask.sum() <= 9 * len(hits) + 9
+
+
+def test_a_long_track_is_followed_to_its_end():
+    image = _lit_order(np.full(200, 100.0))
+    track = np.arange(12) // 3 + 38, np.arange(90, 102)
+    image[track] += 800
+    assert find_cosmics(image, 1.0, 3.0)[track].mean() > 0.8
+
+
+def test_emission_lines_are_no_cosmic_rays():
+    for level, peak in ((5, 500), (200, 5000), (200, 40000)):
+        image = _lit_order(np.full(200, float(level)), line=(100, peak))
+        assert not find_cosmics(image, 1.0, 3.0)[34:47, 90:111].any()
+
+
+def test_molecular_band_heads_are_no_cosmic_rays():
+    x = np.arange(200)
+    bands = 5000 * (1 - 0.8 * np.exp(-(x % 50) / 15))
+    assert not find_cosmics(_lit_order(bands), 1.0, 3.0)[34:47].any()
+
+
+def test_flux_under_a_cosmic_ray_is_recovered():
+    o = _fake_order()
+    o.divisor, o.pattern = np.ones(200), 0.0
+    image = _lit_order(np.full(200, 2000.0))
+    none = np.zeros(200, bool)
+    o.set_science(image, image, none, 1.0, 3.0)
+    truth, error = o.science, o.science_err
+    hit = image.copy()
+    hit[42, 100] += 5000
+    o.set_science(hit, hit, none, 1.0, 3.0, find_cosmics(hit, 1.0, 3.0))
+    assert abs(o.science[100] - truth[100]) < 4 * o.science_err[100]
+    assert o.science_err[100] > error[100]
+    assert np.array_equal(np.delete(o.science, 100), np.delete(truth, 100))
+
+
+def test_column_lost_to_a_cosmic_ray_gets_an_infinite_error():
+    o = _fake_order()
+    o.divisor, o.pattern = np.ones(200), 0.0
+    image = _lit_order(np.full(200, 100.0))
+    hits = np.zeros(image.shape, bool)
+    hits[:, 100] = True
+    o.set_science(image, image, np.zeros(200, bool), 1.0, 3.0, hits)
+    assert np.flatnonzero(np.isinf(o.science_err)).tolist() == [100]
+    assert np.isfinite(o.science).all()
+
+
+def test_the_bluest_frame_is_traced_even_when_it_is_faint():
+    rng = np.random.default_rng(5)
+    y = np.arange(800)
+    rows = np.arange(40, 780, 20)
+
+    def frame(peak, first):
+        cut = sum(peak * np.exp(-0.5 * ((y - r) / 1.7) ** 2)
+                  for r in rows if r >= first)
+        return cut[:, None] + rng.normal(0, 1, (800, 60))
+
+    with tempfile.TemporaryDirectory() as d:
+        files = []
+        for i, image in enumerate([frame(9000, 200), frame(8000, 180),
+                                   frame(500, 40), frame(300, 100)]):
+            files.append(os.path.join(d, "%d.fits" % i))
+            fits.writeto(files[-1], image)
+        bright, blue = select_trace_frames(files, 0.0, nstack=2)
+        images = trace_images(files, 0.0)
+    assert list(bright) == [0, 1] and blue == 2
+    assert len(images) == 2 and images[0].shape == (800, 60)

@@ -9,8 +9,6 @@ dependencies = [
     "matplotlib>=3.7",
     "pandas>=2.0",
     "astropy>=5.3",
-    "tqdm>=4.65",
-    "spectres>=2.2",
 ]
 
 # Flat script layout, not an installable package: `uv sync` should only create
