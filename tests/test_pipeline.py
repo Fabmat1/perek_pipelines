@@ -8,7 +8,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from echelle_reduction import (normalize_single_order, _fit_continuum,
                                get_detector_noise, measure_detector_noise,
-                               edge_keep, resample_variance, _bin_edges)
+                               edge_keep, resample_variance, _bin_edges,
+                               order_outputs)
 from resample_backend import resample
 from identify_orders import trace_windows, FALLBACK_WINDOWS
 from orders import SpectralOrder, gaussian_pixel_weights_2d
@@ -370,6 +371,313 @@ def test_output_stem_leaves_ordinary_names_alone():
 def test_output_stem_only_drops_the_trailing_extension():
     # ".fit" also appears inside the name here
     assert output_stem("fit.fit", "XY_1") == "fit_XY_1"
+
+
+def _order_block(n=2048, nm=50):
+    """Orders that follow the grating relation exactly."""
+    out = []
+    x = np.linspace(-1, 1, n)
+    for i, m in enumerate(range(40, 40 + nm)):
+        o = SpectralOrder(i + 1)
+        o.wl = (355900.0 - 2600.0 * x - 90.0 * x ** 2 + 0.5 * (m - 65) * x) / m
+        o.wl_night = o.wl
+        o.science = np.full(n, 2.0)
+        o.science_err = np.full(n, 0.2)
+        o.flat = np.full(n, 100.0)
+        o.cal_pix = np.linspace(10, n - 10, 20)
+        o.cal_wl = np.interp(o.cal_pix, np.arange(n) + 1.0, o.wl)
+        o.cal_wl_fwhm = o.cal_wl / 30000.0
+        o.dispersion_ok = True
+        out.append(o)
+    return out
+
+
+def test_order_outputs_keep_native_pixels_and_do_not_flat_field_twice():
+    o = _order_block()
+    out = order_outputs(o, margin=2, blaze_correct=False, max_wl=1e5)
+    assert len(out) == len(o)
+    by_id = {d["id"]: d for d in out}
+    d = by_id[10]
+    assert d["m"] == 49
+    assert np.allclose(d["wl"], np.sort(o[9].wl[2:-2]))
+    assert np.allclose(d["flux"], 2.0) and np.allclose(d["error"], 0.2)
+    assert np.allclose(d["res"], 30000.0)
+    assert d["fit_rms"] < 1e-6 and d["n_lines"] == 20
+
+
+def test_order_outputs_divide_flux_and_error_by_the_blaze():
+    from unittest.mock import patch
+
+    def fake(wls, flats, sciences, ids=None):
+        assert [len(w) for w in wls] == [len(f) for f in flats]
+        return [np.full(len(w), 0.5) for w in wls], ids
+
+    with patch("blaze_model.blazes_for_orders", fake):
+        d = order_outputs(_order_block(), max_wl=1e5)[0]
+    assert np.allclose(d["flux"], 4.0) and np.allclose(d["error"], 0.4)
+    assert d["blaze_correct"]
+
+
+def test_order_outputs_apply_the_barycentric_shift():
+    from echelle_reduction import wlshift
+
+    o = _order_block()
+    a = order_outputs(o, blaze_correct=False, max_wl=1e5)[0]
+    b = order_outputs(o, blaze_correct=False, max_wl=1e5, vel_corr=30.0)[0]
+    assert np.allclose(b["wl"], wlshift(a["wl"], 30.0))
+
+
+def test_repair_replaces_only_the_order_that_breaks_the_grating_relation():
+    from grating import repair_from_neighbours
+
+    orders = _order_block()
+    truth = [o.wl.copy() for o in orders]
+    assert repair_from_neighbours(orders) == []
+
+    # 9 km/s off with a tilt, as a misidentified arc line set gives
+    x = np.linspace(-1, 1, len(truth[9]))
+    orders[9].wl = truth[9] * (1 + (9.0 + 6.0 * x) / 299792.458)
+    assert repair_from_neighbours(orders) == [10]
+    assert orders[9].wl_predicted
+    for o, t in zip(orders, truth):
+        assert np.max(np.abs(o.wl - t) / t) * 299792.458 < 0.05
+
+
+def test_bad_columns_are_found_but_lines_are_not():
+    from echelle_reduction import bad_columns
+    rng = np.random.default_rng(3)
+    x = np.arange(2000)
+    flux = 1000 + rng.normal(0, 10, (30, 2000))
+    error = np.full(flux.shape, 10.0)
+    flux[5:12, 556] -= 150                      # trap, several orders
+    flux[20, 900] = 0                           # one order only
+    for i in (3, 4, 5):                         # real lines, same column
+        flux[i] -= 800 * np.exp(-0.5 * ((x - 1300) / 1.5) ** 2)
+    assert bad_columns(flux, error).tolist() == [556]
+
+
+# --- global arc solution ----------------------------------------------------
+
+def _moved_arc(shift=0.0, tilt=0.0, row_shift=0.0, scale=1.0, seed=0):
+    """Extracted orders holding catalogue lines, moved against `_arc_seed`."""
+    from arc_solution import FWHM
+    rng = np.random.default_rng(seed)
+    cat = np.sort(np.random.default_rng(5).uniform(3800, 9000, 3500))
+    n = 2048
+    pix = np.arange(n) + 1.0
+    spectra, rows, truth = [], [], []
+    for m in range(45, 90):
+        u = 2 * (m - 45) / 44 - 1
+        wl = _arc_wave(pix - shift - tilt * u, m)
+        y = rng.normal(0, 2.0, n)
+        for w in cat[(cat > wl.min()) & (cat < wl.max())]:
+            c = np.interp(w, wl[::-1], pix[::-1])
+            y += scale * 10 ** rng.uniform(1.5, 4) * np.exp(
+                -0.5 * ((pix - c) / (4.0 / FWHM)) ** 2)
+        spectra.append(y)
+        rows.append(_arc_row(m) + row_shift)
+        truth.append(wl)
+    return spectra, np.array(rows), truth, cat
+
+
+def _arc_wave(x, m):
+    v = (x - 1024.5) / 1024
+    return (355900.0 - 2600.0 * v - 90.0 * v ** 2 + 0.5 * (m - 65) * v) / m
+
+
+def _arc_row(m):
+    return 1600.0 - 12.0 * (m - 45) - 0.1 * (m - 45) ** 2
+
+
+def _arc_seed(spoil=()):
+    """Reference tables; orders in `spoil` are misidentified by 100 km/s."""
+    from arc_solution import seed_from_tables
+    tables = {}
+    for m in range(45, 90):
+        x = np.linspace(60, 1980, 15)
+        wave = _arc_wave(x, m)
+        if m in spoil:
+            wave = wave * (1 + 100 / 299792.458)
+        tables[_arc_row(m)] = np.column_stack([x, wave, wave])
+    return seed_from_tables(tables)
+
+
+def _arc_error(solution, truth):
+    pix = np.arange(2048) + 1.0
+    return max(np.max(np.abs(solution["surface"](pix, m) - wl) / wl)
+               for m, wl in zip(range(45, 90), truth)) * 299792.458
+
+
+def test_global_arc_solution_follows_a_moved_spectrograph():
+    from arc_solution import solve_arc
+    seed = _arc_seed(spoil=(52, 89))
+    for shift, tilt, dy in ((0, 0, 0), (17.3, 2.5, -30), (-21.0, -3.0, 26)):
+        spectra, rows, truth, cat = _moved_arc(shift, tilt, dy)
+        sol = solve_arc(spectra, rows, seed, cat)
+        assert np.array_equal(sol["m"], np.arange(45, 90))
+        assert _arc_error(sol, truth) < 0.3
+
+
+def test_global_arc_solution_with_missing_and_false_traces():
+    from arc_solution import solve_arc
+    spectra, rows, truth, cat = _moved_arc(5.0, 1.0, 8.0)
+    m = np.arange(45, 90).astype(float)
+    keep = np.setdiff1d(np.arange(45), [3, 4, 17, 30, 44])
+    spectra = [spectra[i] for i in keep] + [0.5 * (spectra[20] + spectra[21])]
+    rows = np.append(rows[keep], 0.5 * (rows[20] + rows[21]))
+    sol = solve_arc(spectra, rows, _arc_seed(), cat)
+    assert np.array_equal(sol["m"][:-1], m[keep])
+    assert np.isnan(sol["m"][-1])
+    assert _arc_error(sol, truth) < 0.3
+
+
+def test_global_arc_solution_refuses_noise():
+    import pytest
+    from arc_solution import solve_arc
+    rng = np.random.default_rng(2)
+    _, rows, _, cat = _moved_arc()
+    with pytest.raises(ValueError):
+        solve_arc([rng.normal(0, 2, 2048) for _ in rows], rows, _arc_seed(),
+                  cat)
+
+
+def test_bundled_line_sets_agree_with_the_grating_relation():
+    from arc_solution import seed_from_tables
+    from calibrate import read_idcomp_dir
+    from grating import order_numbers
+    from paths import IDCOMP_SETS
+    for _, path in IDCOMP_SETS:
+        tables = read_idcomp_dir(path)
+        surface = seed_from_tables(tables).surface
+        m = order_numbers([np.polyval(np.polyfit(t[:, 0] - 1024, t[:, 2], 2), 0)
+                           for t in tables.values()])
+        for t, mm in zip(tables.values(), m):
+            v = (surface(t[:, 0], mm) - t[:, 2]) / t[:, 2] * 299792.458
+            assert np.sqrt(np.mean(v ** 2)) < 1.0, (path, mm)
+
+
+def test_unblended_lines_depend_on_the_resolution():
+    from arc_solution import bright_lines, unblended_lines
+    wave = np.array([5000.0, 5000.2, 5010.0, 5020.0, 5020.2])
+    intensity = np.array([1000.0, 500.0, 800.0, 1e5, 1.0])
+    sharp = unblended_lines(wave, intensity, np.full(5, 0.05), 0.002)
+    broad = unblended_lines(wave, intensity, np.full(5, 0.20), 0.006)
+    assert sharp.all()
+    # a neighbour of 1e-5 does no harm, but is itself lost
+    assert broad.tolist() == [False, False, True, True, False]
+    assert bright_lines(wave, intensity, nblock=1, nkeep=2).tolist() \
+        == [5000.0, 5020.0]
+
+
+def test_saturated_peaks_are_left_out():
+    from arc_solution import measure_order
+    x = np.arange(2048)
+    y = np.random.default_rng(1).normal(0, 2, 2048)
+    for c in range(100, 2000, 100):
+        y += 1000 * np.exp(-0.5 * ((x - c) / 1.6) ** 2)
+    bad = np.zeros(2048, bool)
+    bad[490:511] = True
+    centres = measure_order(y, saturated=bad)[:, 0] - 1
+    assert len(centres) == 18
+    assert np.abs(centres - 500).min() > 50
+
+
+def test_bundled_atlas_holds_the_brightest_lines():
+    from calibrate import load_thar_list
+    from paths import THAR_ATLAS
+    atlas = load_thar_list(THAR_ATLAS)
+    wave = atlas["wave_air"].to_numpy()
+    assert (np.diff(wave) >= 0).all()
+    for line in (4426.001, 4806.020, 5587.026, 6416.307, 6965.431, 8264.522):
+        near = np.abs(wave - line) < 0.003
+        assert atlas["intensity"][near].max() > 1e5, line
+
+
+# --- trace surface ---------------------------------------------------------
+
+def _trace_row(x, k):
+    u = (x - 1024) / 1024
+    return 200 + 16 * k + 0.12 * k ** 2 - (30 + 0.2 * k) * u ** 2 + 6 * u
+
+
+def _trace_frame(brightness, npix=2048, seed=4):
+    rng = np.random.default_rng(seed)
+    rows, x = np.arange(1000)[:, None], np.arange(npix)
+    frame = rng.normal(100, 2, (1000, npix))
+    for k, amp in enumerate(brightness):
+        frame += amp * np.exp(-0.5 * ((rows - _trace_row(x, k)) / 1.7) ** 2)
+    return frame
+
+
+def _trace_order(i, k, offset=0.0, columns=(5, 2040)):
+    from orders import SpectralOrder
+    o = SpectralOrder(i)
+    o.pixel_x = np.linspace(*columns, 100)
+    o.pixel_y = _trace_row(o.pixel_x, k) + offset
+    o.order_width = np.full(100, 4.0)
+    o.pixel_mask_good = np.ones(100, bool)
+    o.solution = np.polyfit(o.pixel_x, o.pixel_y, 3)
+    return o
+
+
+def test_trace_surface_fills_gaps_and_finds_faint_orders():
+    from trace_surface import regular_orders
+    # 32 orders with light; the last ones are faint and were not traced
+    frame = _trace_frame([300.0] * 26 + [40, 30, 20, 15, 10, 8])
+    found = [k for k in range(2, 27) if k not in (7, 15, 16)]
+    orders = [_trace_order(i, k) for i, k in enumerate(found)]
+    orders.append(_trace_order(90, 10.5))               # between two orders
+    orders[5] = _trace_order(5, found[5], offset=0.0, columns=(5, 600))
+    out = regular_orders(orders, frame)
+    assert len(out) == 32
+    x = np.arange(20, 2030)
+    for k, o in enumerate(out):
+        assert np.abs(np.polyval(o.solution, x)
+                      - _trace_row(x, k)).max() < 0.3, k
+
+
+def test_trace_surface_stops_where_the_light_does():
+    from trace_surface import regular_orders
+    frame = _trace_frame([0, 0, 0] + [200.0] * 22 + [0, 0, 0])
+    out = regular_orders([_trace_order(k, k) for k in range(3, 25)], frame)
+    assert len(out) == 22
+
+
+def test_arc_drift_recovers_a_known_shift_and_its_sign():
+    from calibrate import measure_arc_drift
+
+    ny, nx = 400, 2048
+    rng = np.random.default_rng(1)
+    pix = np.arange(nx, dtype=float)
+    orders = _order_block()[:12]
+    lines = [np.sort(rng.uniform(40, nx - 40, 40)) for _ in orders]
+
+    def frame(shift):
+        img = np.zeros((ny, nx))
+        for k, o in enumerate(orders):
+            spec = sum(5000 * np.exp(-0.5 * ((pix - c - shift) / 1.5) ** 2)
+                       for c in lines[k])
+            y0 = 30 * (k + 1)
+            for y in range(y0 - 4, y0 + 5):
+                img[y] += spec * np.exp(-0.5 * ((y - y0) / 1.5) ** 2)
+        return img
+
+    for k, o in enumerate(orders):
+        o.solution = np.array([0.0, 0.0, 0.0, 30.0 * (k + 1)])
+        o.w_fcn = lambda c: np.full(len(c), 3.5)
+
+    base, late = frame(0.0), frame(0.3)
+    zero = np.zeros((ny, nx))
+    times = [60000.0, 60000.001, 60000.4, 60000.401]
+    mjd, v = measure_arc_drift(orders, [base, base, late, late], times,
+                               zero, base)
+    # the same wavelength lands 0.3 px further on
+    kms = np.median([np.median(np.gradient(o.wl) / o.wl) for o in orders]) \
+        * 299792.458
+    assert len(mjd) == 2
+    assert abs(v[0]) < 0.01
+    assert abs(v[1] + 0.3 * kms) < 0.02
+    assert measure_arc_drift(orders, [base, late], times[:2], zero, base) is None
 
 
 _IDCOMP_RECORD = """begin\tidentify tzc01 - Ap 1

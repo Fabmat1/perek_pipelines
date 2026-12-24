@@ -7,9 +7,12 @@ from matplotlib import pyplot as plt
 from tools import (Gaussian_res, polynomial, curve_fit_reject, pair_generation,
                    shared_pool, shared, publish_shared)
 from orders import extract_order_for_calib
-from grating import enforce_invariant
+from grating import enforce_invariant, repair_from_neighbours, C_KMS
+from arc_solution import seed_from_tables, solve_arc, apply_solution
+from paths import THAR_ATLAS
 from tqdm import tqdm
-from scipy.interpolate import interp1d
+from scipy.interpolate import CubicSpline, interp1d
+from scipy.ndimage import minimum_filter
 from scipy.signal import find_peaks
 
 
@@ -103,7 +106,8 @@ def fit_comparison(linetable, comparison, pixel_window=8, DEBUG_PLOTS=False,
     """Fit the arc lines of one order."""
 #    DEBUG_PLOTS = True
 
-    line_wls = (linetable[:, 1] + linetable[:, 2]) / 2
+    # column 1 is the reference epoch's own fit, column 2 the catalogue
+    line_wls = linetable[:, 2]
     line_px = linetable[:, 0]
     mask_good = (line_px>=0) & (line_wls>0)
     line_px = line_px[mask_good]
@@ -370,7 +374,7 @@ def solve_wavelength(linetable, order,
         ngood = np.sum(mask_good_disp)
         ngoods.append(ngood)
 
-        linetable[:, 0] = wavelength_to_pixel((linetable[:, 1]+linetable[:, 2])/2,
+        linetable[:, 0] = wavelength_to_pixel(linetable[:, 2],
                                               params, pixels, polynomial)
 
         # If no ThAr list or last iteration, break
@@ -524,6 +528,74 @@ def solve_dispersion_shifts(id_order_pairs, orders, linelists, avg_aps,
     return {int(i): float(v) for i, v in zip(idxs, vals)}
 
 
+def _arc_shift(ref, arc, noise=5.0, nit=3):
+    """Shift of `arc` against `ref` in pixels, by weighted least squares."""
+    ref = ref - minimum_filter(ref, size=51)
+    arc = arc - minimum_filter(arc, size=51)
+    pix = np.arange(len(ref), dtype=float)
+    w = 1.0 / np.sqrt(np.maximum(ref, 0) + noise ** 2)
+    # linear interpolation would smear the lines and bias the shift low
+    spline = CubicSpline(pix, ref)
+    shift = 0.0
+    for _ in range(nit):
+        moved = spline(pix - shift)
+        slope = np.gradient(moved)
+        a = np.stack([moved, -slope, np.ones_like(pix)], axis=1)[20:-20]
+        coef = np.linalg.lstsq(a * w[20:-20, None], (arc * w)[20:-20],
+                               rcond=None)[0]
+        if coef[0] <= 0:
+            return np.nan
+        shift += coef[1] / coef[0]
+    return shift
+
+
+def measure_arc_drift(orders, comps, times, biases, reference, max_gap=0.02,
+                      min_orders=10, verbose=False):
+    """Velocity zero point of each block of arcs against `reference`, the arc
+    the solution was made from. Returns (mjd, km/s), or None.
+
+    Arcs more than `max_gap` days apart belong to different blocks.
+    """
+    times = np.asarray(times, dtype=float)
+    if len(times) != len(comps) or not np.isfinite(times).all():
+        return None
+    isort = np.argsort(times)
+    blocks = np.split(isort, np.flatnonzero(np.diff(times[isort]) > max_gap) + 1)
+    if len(blocks) < 2:
+        return None
+
+    ny, nx = biases.shape
+    apertures = [(o,) + o.aperture(ny, nx) for o in orders
+                 if o.wl is not None and getattr(o, "dispersion_ok", True)]
+
+    def extract(frame):
+        out = []
+        for _, col, yp, weights in apertures:
+            data = (frame - biases)[np.clip(yp, 0, ny - 1), col[:, None]]
+            out.append(np.einsum("ij,ij->i", data, weights))
+        return out
+
+    ref = extract(np.asarray(reference, dtype=float))
+    mjd, drift = [], []
+    for block in blocks:
+        arc = extract(np.median([np.asarray(comps[i], dtype=float)
+                                 for i in block], axis=0))
+        v = []
+        for (o, _, _, _), r, a in zip(apertures, ref, arc):
+            kms_per_pix = np.median(np.gradient(o.wl) / o.wl) * C_KMS
+            v.append(-_arc_shift(r, a) * kms_per_pix)
+        v = np.array(v)[np.isfinite(v)]
+        if len(v) < min_orders:
+            return None
+        mjd.append(float(np.mean(times[block])))
+        drift.append(float(np.median(v)))
+        if verbose:
+            scatter = 1.4826 * np.median(np.abs(v - drift[-1]))
+            print("- arc block at MJD %.3f: %+.3f km/s (order scatter %.3f)"
+                  % (mjd[-1], drift[-1], scatter))
+    return np.array(mjd), np.array(drift)
+
+
 def process_dispersion(args):
     """wrapper for solving dispersion relations using multiprocessing"""
     j, idx_id, idx_order, o, DEBUG_PLOTS = args
@@ -656,23 +728,9 @@ def solve_idcomp_offset(ap_idcomp, ap_measure, search=None, coarse=0.5, fine=0.0
     return offset, residual, quality
 
 
-def find_dispersion(orders, biases, comps,
-                    idcomp_dir, idcomp_offset="auto",
-                    thar_list=None,
-                    verbose=False, DEBUG_PLOTS=False):
-
-    npix_x = biases.shape[1]
-    # estimate y-pos of each order at the center of the x axis
-    ap_measure = []
-    for o in orders:
-        ap = float(polynomial(npix_x / 2, *o.solution))
-        o.pixel_y_cen = ap
-        ap_measure.append(ap)
-
-    times_sigma = 2
-
-    raw_lists = {}
-    skipped = []
+def read_idcomp_dir(idcomp_dir, verbose=False):
+    """Line tables of an `identify` directory, by aperture row."""
+    tables, skipped = {}, []
     for file in sorted(os.listdir(idcomp_dir)):
         path = os.path.join(idcomp_dir, file)
         if not os.path.isfile(path):
@@ -684,13 +742,61 @@ def find_dispersion(orders, biases, comps,
         if aplo is None or aphi is None or len(table) == 0:
             skipped.append(file)
             continue
-        raw_lists[(aplo + aphi) / 2] = table
-    if not raw_lists:
+        tables[(aplo + aphi) / 2] = table
+    if not tables:
         raise ValueError("no idcomp line lists found in %s" % idcomp_dir)
     if verbose:
         print("- %d idcomp line lists from %s%s"
-              % (len(raw_lists), idcomp_dir,
+              % (len(tables), idcomp_dir,
                  " (ignored %s)" % ", ".join(skipped) if skipped else ""))
+    return tables
+
+
+def find_dispersion_global(orders, biases, comps, idcomp_dir, thar_list=None,
+                           verbose=False):
+    """One wavelength surface for all orders; see `arc_solution`."""
+    ny, npix = biases.shape
+    for o in orders:
+        o.pixel_y_cen = float(polynomial(npix / 2, *o.solution))
+    seed = seed_from_tables(read_idcomp_dir(idcomp_dir, verbose=verbose),
+                            npix=npix)
+    if thar_list is None:
+        thar_list = load_thar_list(THAR_ATLAS)
+        thar_list = thar_list[thar_list["wave_err"] < 0.003]
+    intensity = thar_list["intensity"].to_numpy() \
+        if "intensity" in thar_list else None
+
+    if verbose: print("- extracting orders")
+    with shared_pool({"biases": biases, "comps": comps}) as pool:
+        for i, o in pool.map(extract_order_for_calib,
+                             [(i, o, 2) for i, o in enumerate(orders)]):
+            orders[i] = o
+
+    solution = solve_arc([o.comparison_orig for o in orders],
+                         [o.pixel_y_cen for o in orders], seed,
+                         thar_list["wave_air"].to_numpy(), intensity,
+                         [o.comparison_saturated for o in orders],
+                         verbose=verbose)
+    return apply_solution(orders, solution, verbose=verbose)
+
+
+def find_dispersion(orders, biases, comps,
+                    idcomp_dir, idcomp_offset="auto",
+                    thar_list=None,
+                    verbose=False, DEBUG_PLOTS=False):
+    """Every order solved on its own from its reference table."""
+
+    npix_x = biases.shape[1]
+    # estimate y-pos of each order at the center of the x axis
+    ap_measure = []
+    for o in orders:
+        ap = float(polynomial(npix_x / 2, *o.solution))
+        o.pixel_y_cen = ap
+        ap_measure.append(ap)
+
+    times_sigma = 2
+
+    raw_lists = read_idcomp_dir(idcomp_dir, verbose=verbose)
 
     if isinstance(idcomp_offset, str) and idcomp_offset == "auto":
         idcomp_offset, _, _ = solve_idcomp_offset(
@@ -751,6 +857,7 @@ def find_dispersion(orders, biases, comps,
 
     try:
         enforce_invariant(orders, verbose=verbose)
+        repair_from_neighbours(orders, verbose=verbose)
     except Exception as exc:
         warnings.warn("grating-relation check skipped: %s" % exc)
     """

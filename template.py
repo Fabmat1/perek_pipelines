@@ -5,6 +5,7 @@ for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
              "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
     os.environ.setdefault(_var, "1")
 
+import glob
 import re
 import sys
 import multiprocessing
@@ -14,7 +15,8 @@ import numpy as np
 import pandas as pd
 from astropy.io import fits
 from matplotlib import pyplot as plt
-from echelle_reduction import extract_spectrum
+from echelle_reduction import (extract_spectrum, order_outputs,
+                               mid_exposure_mjd)
 from identify_orders import select_trace_frames
 from resample_backend import BACKEND
 from calibrate import load_thar_list
@@ -37,12 +39,7 @@ def parse_args(argv=None):
                    help="only reduce science frames whose filename contains "
                         "NAME (default: all of them)")
     p.add_argument("--idcomp-dir", default="auto",
-                   help="directory with idcomp line identifications, or "
-                        "\"auto\" to pick the bundled set that matches the "
-                        "night's date. The sets are not interchangeable: the "
-                        "wrong one shifts the whole wavelength scale by tens "
-                        "of km/s without failing or warning "
-                        "(default: %(default)s)")
+                   help="reference line set, or \"auto\" (by date)")
     p.add_argument("--idcomp-offset", default="auto", metavar="PX",
                    help="cross-dispersion shift in pixels between the idcomp "
                         "reference and this night; \"auto\" measures it from "
@@ -58,13 +55,13 @@ def parse_args(argv=None):
                         "the blue cutoff is set by the best frame, the rest "
                         "guard against cosmics and a bad pick "
                         "(default: %(default)s)")
+    p.add_argument("--arc-method", choices=("global", "per-order"),
+                   default="global",
+                   help="one wavelength surface, or every order alone "
+                        "(default: %(default)s)")
     p.add_argument("--thar-list", default=None, metavar="LIST",
-                   help='refine the wavelength solution against ThAr line '
-                        'lists. Requires a value: "both" (or "lovis,murphy") '
-                        'to merge the two bundled lists, "lovis", "murphy", '
-                        'or a comma-separated list of paths. Lovis & Pepe '
-                        '(2007) ends at 6912 A, so Murphy (2007) is what '
-                        'covers the reddest orders (default: disabled)')
+                   help='ThAr catalogue: "lovis", "murphy", "both", or '
+                        'comma-separated paths (default: full atlas)')
     p.add_argument("--no-normalize", dest="normalize", action="store_false",
                    help="skip continuum normalisation")
     p.add_argument("--no-scattered", dest="remove_scattered",
@@ -77,6 +74,8 @@ def parse_args(argv=None):
                    help="do not write the .fits output")
     p.add_argument("--no-ascii", dest="save_as_ascii", action="store_false",
                    help="do not write the .dat output")
+    p.add_argument("--no-orders", dest="save_orders", action="store_false",
+                   help="do not write the per-order .fit files")
     p.add_argument("--plot", dest="plot_spectra", action="store_true",
                    help="show the merged spectrum for each frame")
     p.add_argument("--debug-plots", dest="DEBUG_PLOTS", action="store_true",
@@ -153,7 +152,9 @@ def main(argv=None):
                      verbose=args.verbose,
                      save_as_fits=args.save_as_fits,
                      save_as_ascii=args.save_as_ascii,
+                     save_orders=args.save_orders,
                      thar_list=thar_list,
+                     arc_method=args.arc_method,
                      plot_spectra=args.plot_spectra,
                      DEBUG_PLOTS=args.DEBUG_PLOTS,
                      fatal_if_empty=len(data_dirs) == 1)
@@ -195,6 +196,57 @@ def output_stem(frame, object_name):
     return re.sub(r"_+", "_", stem).strip("_")
 
 
+def add_reduction_keys(header, s):
+    """Record the time and velocity corrections in an output header."""
+    if s["bjd"] is not None:
+        header["BJD"] = (s["bjd"], "Barycentric JD (TDB), exposure midpoint")
+    if s.get("barycorr") is not None:
+        header["BARYCORR"] = (s["barycorr"], "Barycentric RV correction [km/s]")
+    header["BARYAPPL"] = (bool(s.get("barycorr_applied", False)),
+                          "BARYCORR applied to the wavelengths")
+    header["ARCDRIFT"] = (s["drift"], "Arc drift applied to wavelengths [km/s]")
+    header["ARCINTER"] = (s["arc_drift"] is not None,
+                          "Zero point interpolated between arc blocks")
+
+
+def order_files(odir):
+    return sorted(glob.glob(os.path.join(glob.escape(odir), "order_m*.fit")))
+
+
+def write_orders(odir, s, header):
+    """One FITS table per order, named by physical order number."""
+    tables = order_outputs(
+        s["orders"], verbose=False,
+        vel_corr=s["barycorr"] if s["barycorr_applied"] else None)
+    os.makedirs(odir, exist_ok=True)
+    written = []
+    for d in tables:
+        if d["m"] is None:
+            continue
+        hdr = header.copy()
+        add_reduction_keys(hdr, s)
+        hdr["ORDER"] = (d["m"], "Physical echelle order number")
+        hdr["ORDERIDX"] = (int(d["id"]), "Order index on the detector")
+        hdr["NORMALIZ"] = (False, "Continuum normalised")
+        hdr["BLAZECOR"] = (d["blaze_correct"], "Residual blaze divided out")
+        hdr["WAVEPRED"] = (d["predicted"], "Solution predicted from neighbours")
+        hdr["WAVENLIN"] = (d["n_lines"], "Arc lines in the wavelength solution")
+        # FITS cannot store a NaN card value
+        if np.isfinite(d["fit_rms"]):
+            hdr["WAVERMS"] = (d["fit_rms"], "Arc line residual rms [km/s]")
+        cols = [fits.Column(name=name, array=d[key], format="D")
+                for name, key in (("WAVE", "wl"), ("FLUX", "flux"),
+                                  ("ERROR", "error"), ("RES", "res"))]
+        path = os.path.join(odir, "order_m%02d.fit" % d["m"])
+        # renamed when complete, so an interrupted run leaves no broken file
+        fits.HDUList([fits.PrimaryHDU(header=hdr),
+                      fits.BinTableHDU.from_columns(cols, name="SCIENCE")]
+                     ).writeto(path + ".part", overwrite=True)
+        os.replace(path + ".part", path)
+        written.append(path)
+    return written
+
+
 def reduce_night(dir, idcomp_dir, fn_science=None,
                  idcomp_offset="auto",
                  frame_for_slice=None,
@@ -204,8 +256,10 @@ def reduce_night(dir, idcomp_dir, fn_science=None,
                  normalize=True,
                  remove_scattered=True,
                  thar_list=None,
+                 arc_method="global",
                  save_as_fits=True,
                  save_as_ascii=True,
+                 save_orders=True,
                  plot_spectra=False,
                  DEBUG_PLOTS=False,
                  fatal_if_empty=True):
@@ -213,6 +267,7 @@ def reduce_night(dir, idcomp_dir, fn_science=None,
     flats = []
     biases = []
     comps = []
+    comp_times = []
 
     science = []
     scname = []
@@ -230,6 +285,7 @@ def reduce_night(dir, idcomp_dir, fn_science=None,
                 flats.append(data)
             elif ftype == "comp":
                 comps.append(data)
+                comp_times.append(mid_exposure_mjd(header))
             else:
                 all_science.append(file)
                 if (fn_science is None) or (fn_science in file):
@@ -263,15 +319,20 @@ def reduce_night(dir, idcomp_dir, fn_science=None,
             trace_frames = None
 
     orders = None
+    arc_drift = None
     for i in range(len(science)):
         fp = science[i]
         name = scname[i]
 
-        fp_save = os.path.join(outdir, output_stem(fp, name))
+        stem = output_stem(fp, name)
+        fp_save = os.path.join(outdir, stem)
         fp_save_fits = fp_save + ".fits"
         fp_save_ascii = fp_save + ".dat"
+        odir = os.path.join(outdir, "orders_" + stem)
+        orders_missing = save_orders and not order_files(odir)
         if (save_as_fits and (not os.path.exists(fp_save_fits))) or \
-           (save_as_ascii and (not os.path.exists(fp_save_ascii))):
+           (save_as_ascii and (not os.path.exists(fp_save_ascii))) or \
+           orders_missing:
             print("> reducing %s (%s)" % (fp, name))
             tstart = time.time()
             if frame_for_slice == "auto":
@@ -286,15 +347,18 @@ def reduce_night(dir, idcomp_dir, fn_science=None,
                                  idcomp_offset=idcomp_offset,
                                  frame_for_slice=frame_for_slice_i,
                                  orders=orders,
+                                 comp_times=comp_times, arc_drift=arc_drift,
                                  normalize=normalize,
                                  remove_scattered=remove_scattered,
                                  idcomp_dir=idcomp_dir,
                                  thar_list=thar_list,
+                                 arc_method=arc_method,
                                  verbose=verbose,
                                  DEBUG_PLOTS=DEBUG_PLOTS)
             tstop = time.time()
             print("> done in %.1f s" % (tstop-tstart))
             orders = s["orders"]
+            arc_drift = s["arc_drift"]
 
             mask_good = np.isfinite(s["error"]) & (s["error"] > 0)
             if np.any(mask_good):
@@ -307,14 +371,7 @@ def reduce_night(dir, idcomp_dir, fn_science=None,
                 # steal the original header
                 with fits.open(os.path.join(dir, fp)) as hdul:
                     header = hdul[0].header
-                if s["bjd"] is not None:
-                    header["BJD"] = (s["bjd"],
-                                     "Barycentric JD (TDB), exposure midpoint")
-                if s.get("barycorr") is not None:
-                    header["BARYCORR"] = (s["barycorr"],
-                                          "Barycentric RV correction [km/s]")
-                header["BARYAPPL"] = (bool(s.get("barycorr_applied", False)),
-                                      "BARYCORR applied to the wavelengths")
+                add_reduction_keys(header, s)
                 # FITS cannot store a NaN card value
                 if np.isfinite(SNR):
                     header["SNR"] = SNR
@@ -328,6 +385,10 @@ def reduce_night(dir, idcomp_dir, fn_science=None,
                 d_save = np.vstack([s["wave"], s["flux"], s["error"], s["res"]]).T
                 np.savetxt(fp_save_ascii, d_save, fmt="%1.6f")
                 print("> saved to", fp_save_ascii)
+            if save_orders:
+                written = write_orders(odir, s,
+                                       fits.getheader(os.path.join(dir, fp)))
+                print("> saved %d order files to %s" % (len(written), odir))
 
             if plot_spectra:
                 plt.plot(s["wave"], s["flux"], linewidth=1, color="black")

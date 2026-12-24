@@ -703,7 +703,13 @@ def find_orders(frame_for_slice,
 
     if verbose: print(f"- {len(orders)} orders identified")
 
-    repair_short_traces(orders, verbose=verbose)
+    try:
+        from trace_surface import regular_orders
+        orders = regular_orders(orders, frame_for_slice, verbose=verbose)
+    except ValueError as exc:
+        if verbose:
+            print("- no common trace surface (%s); every order on its own" % exc)
+        repair_short_traces(orders, verbose=verbose)
 
     times_sigma = 2
     if DEBUG_PLOTS:

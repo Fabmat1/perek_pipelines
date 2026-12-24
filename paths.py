@@ -13,6 +13,10 @@ DEFAULT_THAR_LIST = os.path.join(PACKAGE_DIR, "thar_lovis_pepe_clean.csv")
 MURPHY_THAR_LIST = os.path.join(PACKAGE_DIR,
                                 "Murphy2007_mnras0378-0221-SD1.txt")
 
+# complete Th and Ar list with intensities: Lovis & Pepe 2007, with the bright
+# lines it lacks and the red from Redman et al. 2014 (Th) and NIST ASD (Ar)
+THAR_ATLAS = os.path.join(PACKAGE_DIR, "thar_atlas.csv")
+
 # example night bundled with the repository
 DEFAULT_DATA_DIR = os.path.join(PACKAGE_DIR, "20240901")
 

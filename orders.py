@@ -30,6 +30,9 @@ def gaussian_pixel_weights_2d(y_pixels, y0, sigma, valid):
     return weights
 
 
+#: raw counts above which a 16-bit pixel is taken as saturated
+SATURATION = 55000
+
 two_log_two = 2 * np.sqrt(2 * np.log(2))
 
 class SpectralOrder:
@@ -50,6 +53,7 @@ class SpectralOrder:
         self.flat = None
         self.comparison = None
         self.comparison_orig = None
+        self.comparison_saturated = None
         self.bias = None
 
         self.science_err = None
@@ -62,6 +66,9 @@ class SpectralOrder:
         self.pixel_flat_weight = None
 
         self.wl = None
+        self.wl_night = None
+        self.wl_predicted = False
+        self.order_number = None
         self.pix = None
 
         self.cal_rms = None
@@ -216,6 +223,14 @@ class SpectralOrder:
 
         intensities = np.einsum("ij,ij->i", col, weights)
         self._store(type, intensities)
+
+    def mark_saturated(self, comps, limit=SATURATION, reach=8):
+        """Columns of the arc within `reach` pixels of a saturated one."""
+        ny, nx = comps.shape
+        columns, y_pixels, _ = self.aperture(ny, nx)
+        bad = (comps[np.clip(y_pixels, 0, ny - 1), columns[:, None]]
+               > limit).any(axis=1)
+        self.comparison_saturated = maximum_filter(bad, 2 * reach + 1)
 
     def extract_variance_along_order(self, raw, bias, gain, read_noise,
                                      times_sigma=2, nframes=1, store="science"):
@@ -528,5 +543,6 @@ def extract_order_for_calib(args):
     biases, comps = shared("biases"), shared("comps")
     o.extract_along_order(biases, "bias", times_sigma=times_sigma)
     o.extract_along_order(comps, "comp", times_sigma=times_sigma)
+    o.mark_saturated(comps)
     o.apply_corrections(comparison=True)
     return idx_order, o

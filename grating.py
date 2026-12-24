@@ -1,5 +1,8 @@
 """Keep every order consistent with the grating equation."""
 import numpy as np
+from numpy.polynomial import chebyshev
+
+C_KMS = 299792.458
 
 #: order numbers an echelle can reach; the OES runs m = 40-93
 M_MIN, M_MAX = 10.0, 300.0
@@ -145,3 +148,58 @@ def enforce_invariant(orders, thar=None, verbose=False, tol=5.0,
               "(m*lambda = %.0f +- %.0f)"
               % (len(good), model["mean_wl"], scale))
     return nfixed
+
+
+def repair_from_neighbours(orders, degree=4, max_rms=1.0, min_orders=20,
+                           nnodes=11, verbose=False):
+    """Replace solutions that break the smooth run of m*lambda(x) with m.
+
+    `max_rms` is in km/s. Returns the ids of the orders replaced; they get
+    `wl_predicted = True`.
+    """
+    good = [o for o in orders if getattr(o, "wl", None) is not None]
+    if len(good) < min_orders:
+        return []
+    m = order_numbers([float(np.median(o.wl)) for o in good])
+    good = [o for o, mm in zip(good, m) if np.isfinite(mm)]
+    m = m[np.isfinite(m)]
+    if len(good) < min_orders or len(np.unique(m)) < len(m):
+        return []
+
+    wl = np.array([o.wl for o in good], dtype=float)
+    npix = wl.shape[1]
+    nodes = np.linspace(0.05 * npix, 0.95 * npix, nnodes).astype(int)
+    u = 2 * (m - m.min()) / (m.max() - m.min()) - 1
+    y = m[:, None] * wl[:, nodes]
+
+    def deviation(keep):
+        fit = chebyshev.chebval(u, chebyshev.chebfit(u[keep], y[keep], degree))
+        return np.sqrt(np.mean(((y - fit.T) / y * C_KMS) ** 2, axis=1))
+
+    # worst first: one bad order drags the fit under its neighbours
+    keep = np.ones(len(m), bool)
+    while keep.sum() > min_orders:
+        rms = np.where(keep, deviation(keep), 0.0)
+        worst = int(np.argmax(rms))
+        if rms[worst] <= max_rms:
+            break
+        keep[worst] = False
+    if keep.sum() <= min_orders:
+        return []
+    # a good order can be thrown out while a worse one still bends the fit
+    keep |= deviation(keep) <= max_rms
+
+    coef = chebyshev.chebfit(u[keep], m[keep, None] * wl[keep], degree)
+    replaced = []
+    for i in np.flatnonzero(~keep):
+        o = good[i]
+        new = chebyshev.chebval(u[i], coef) / m[i]
+        if verbose:
+            off = np.max(np.abs(new - wl[i]) / new) * C_KMS
+            print("- order %s (%.0f A) is up to %.1f km/s off its neighbours: "
+                  "solution predicted from them" % (o.id, np.median(new), off))
+        o.wl = new
+        o.wl_predicted = True
+        o.dispersion_ok = True
+        replaced.append(o.id)
+    return replaced

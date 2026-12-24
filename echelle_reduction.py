@@ -23,7 +23,9 @@ from estimate_noise import estimate_noise
 from tools import (polyfit_reject, curve_fit_reject, pair_generation,
                    mask_section, shared_pool, shared, get_ncpu,
                    fill_nan, Gaussian, Gaussian_res)
-from calibrate import find_dispersion
+from calibrate import (find_dispersion, find_dispersion_global,
+                       measure_arc_drift)
+from grating import order_numbers
 from identify_orders import (SpectralSlice, find_orders)
 from orders import (SpectralOrder, extract_order)
 from scattered import remove_background
@@ -246,6 +248,18 @@ def get_barycorr(frame):
         print("> failed to compute barycorr")
 
     return radvel_corr, bjd
+
+def mid_exposure_mjd(header):
+    """MJD (UTC) of the middle of an exposure, NaN if the header lacks it."""
+    try:
+        date = str(header["DATE-OBS"]).strip()
+        if "T" not in date:
+            date += "T" + str(header["UT"]).strip()
+        exptime = float(header.get("EXPTIME", 0.0))
+        return Time(date, format="isot", scale="utc").mjd + 0.5 * exptime / 86400
+    except (KeyError, TypeError, ValueError):
+        return np.nan
+
 
 def coadd_frames(frames):
     frame = np.sum(frames, axis=0).astype(float) / len(frames)
@@ -846,6 +860,143 @@ def align_normalization(wave, flux, DEBUG_PLOTS=False):
     return flux_renorm
 
 
+def _order_resolution(o, wl):
+    """Resolving power on an order's pixels: a line through the arc lines'
+    values, held constant beyond the first and last of them."""
+    out = np.full(len(wl), np.nan)
+    if o.cal_wl is None or o.cal_wl_fwhm is None:
+        return out
+    x = np.asarray(o.cal_wl, dtype=float)
+    fwhm = np.asarray(o.cal_wl_fwhm, dtype=float)
+    good = np.isfinite(x) & np.isfinite(fwhm) & (fwhm > 0)
+    if not good.any():
+        return out
+    x, y = x[good], x[good] / fwhm[good]
+    if len(x) < 5:
+        out[:] = np.median(y)
+        return out
+    coef = polyfit_reject(x, y, deg=1, thres=3, nit=3)
+    return np.polyval(coef, np.clip(wl, x.min(), x.max()))
+
+
+def bad_columns(flux, error, nsigma=5, min_orders=2):
+    """Detector columns with a one-pixel dip in several orders at once.
+
+    `flux` and `error` are (order, pixel). No spectral line does this: each
+    order has another wavelength there.
+    """
+    def lower(a, k):
+        out = np.full(a.shape, np.nan)
+        out[:, k:-k] = np.minimum(a[:, :-2 * k], a[:, 2 * k:])
+        return out
+
+    sigma = np.full(flux.shape, np.nan)
+    sigma[:, 2:-2] = np.sqrt(error[:, 2:-2] ** 2 + (
+        error[:, :-4] ** 2 + error[:, 4:] ** 2) / 4)
+    depth = lower(flux, 2) - flux
+    with np.errstate(invalid="ignore"):
+        dip = (depth > nsigma * sigma) \
+            & (lower(flux, 1) - flux > 0.6 * depth)
+    return np.flatnonzero(dip.sum(axis=0) >= min_orders)
+
+
+def find_bad_columns(orders, margin, verbose=False):
+    """`bad_columns` of the extracted science orders, as detector columns."""
+    full = [o for o in orders if o.science_err is not None]
+    if len(full) < 3:
+        return np.array([], dtype=int)
+    inner = slice(margin, len(full[0].science) - margin)
+    bad = margin + bad_columns(
+        np.array([np.asarray(o.science, dtype=float)[inner] for o in full]),
+        np.array([np.asarray(o.science_err, dtype=float)[inner]
+                  for o in full]))
+    if verbose and len(bad):
+        print("- bad detector columns left out: %s"
+              % ", ".join(str(b) for b in bad))
+    return bad
+
+
+def order_outputs(orders, max_wl=8900, margin=40, blaze_correct=True,
+                  blaze_min=0.05, vel_corr=None, verbose=True):
+    """Per-order spectra on their own pixels: no continuum fit, no rebinning.
+
+    Flux and error are flat-fielded already; the modelled residual blaze is
+    divided out where there is one. `vel_corr` (km/s) shifts the wavelengths.
+    `margin` pixels go at each end, where the flat fails at the detector edge;
+    `bad_columns` are left out.
+    """
+    usable = [o for o in orders
+              if o.wl is not None and o.science is not None
+              and getattr(o, "dispersion_ok", True) and np.min(o.wl) < max_wl]
+    if not usable:
+        return []
+    numbers = order_numbers([float(np.median(o.wl)) for o in usable])
+    numbers = [n if o.order_number is None else o.order_number
+               for o, n in zip(usable, numbers)]
+
+    def cut(a):
+        return None if a is None \
+            else np.asarray(a, dtype=float)[margin:len(a) - margin]
+
+    wave = [cut(o.wl) for o in usable]
+    flux = [cut(o.science) for o in usable]
+    blazes = [None] * len(usable)
+    if blaze_correct:
+        try:
+            from blaze_model import blazes_for_orders
+            blazes, _ = blazes_for_orders(wave, [cut(o.flat) for o in usable],
+                                          flux, ids=[o.id for o in usable])
+        except Exception as exc:            # never fail a reduction over this
+            if verbose:
+                print("- blaze model unavailable (%s); orders are "
+                      "flat-fielded only" % exc)
+
+    bad = find_bad_columns(usable, margin) - margin
+
+    out = []
+    for o, m, wl, flx, blaze in zip(usable, numbers, wave, flux, blazes):
+        err = cut(o.science_err)
+        err = np.full(len(wl), np.nan) if err is None else err
+        if blaze is not None:
+            known = np.isfinite(blaze)
+            if not known.any():
+                blaze = None
+        if blaze is not None:
+            # held constant past the ends of the tabulated blaze
+            pix = np.arange(len(blaze))
+            blaze = np.interp(pix, pix[known], blaze[known])
+            blaze = np.where(blaze >= blaze_min, blaze, np.nan)
+            flx, err = flx / blaze, err / blaze
+        res = _order_resolution(o, wl)
+        fit_rms = np.nan
+        if o.cal_wl is not None and len(o.cal_wl) and not o.wl_predicted:
+            pix = np.arange(len(o.wl)) + 1.0
+            night = o.wl if o.wl_night is None else o.wl_night
+            at_line = np.interp(o.cal_pix, pix, night)
+            fit_rms = float(np.sqrt(np.mean(np.square(
+                (o.cal_wl - at_line) / at_line)))) * speed_of_light / 1000
+        if vel_corr is not None and np.isfinite(vel_corr):
+            wl = wlshift(wl, vel_corr)
+        keep = np.isfinite(wl) & np.isfinite(flx)
+        keep[bad[bad < len(keep)]] = False
+        rows = np.flatnonzero(keep)
+        rows = rows[np.argsort(wl[rows])]
+        if len(rows) == 0:
+            continue
+        out.append({"id": o.id,
+                    "m": int(m) if np.isfinite(m) else None,
+                    "wl": wl[rows], "flux": flx[rows],
+                    "error": np.where(np.isfinite(err) & (err > 0),
+                                      err, np.nan)[rows],
+                    "res": res[rows],
+                    "blaze_correct": blaze is not None,
+                    "n_lines": 0 if o.cal_wl is None or o.wl_predicted
+                    else len(o.cal_wl),
+                    "fit_rms": fit_rms,
+                    "predicted": bool(o.wl_predicted)})
+    return sorted(out, key=lambda d: d["wl"][0])
+
+
 def merge_orders(olist: list[SpectralOrder], normalize=True, margin=2, max_wl=8900,
                  resolution=30000, blaze_correct=True,
                  DEBUG_PLOTS=False, verbose=True):
@@ -864,6 +1015,12 @@ def merge_orders(olist: list[SpectralOrder], normalize=True, margin=2, max_wl=89
     flat = [None if getattr(o, "flat", None) is None else o.flat[margin:-margin]
             for o in keep]
     oids = [o.id for o in keep]
+
+    bad = find_bad_columns(keep, margin, verbose=verbose) - margin
+    if len(bad):
+        wave, flux, errs, flat = (
+            [None if a is None else np.delete(a, bad) for a in group]
+            for group in (wave, flux, errs, flat))
 
     # sort orders by median wave
     wmed = [np.nanmedian(i) for i in wave]
@@ -980,6 +1137,8 @@ def estimate_resolution(orders, verbose=False, DEBUG_PLOTS=False):
     p = 0.6827
     pl = 0. + 0.5 * (1. - p)
     ph = 1. - 0.5 * (1. - p)
+    all_orders = orders
+    orders = [o for o in orders if len(o.cal_wl) >= 5]
     wl_med = []
     res_med = []
     res_qlo = []
@@ -1046,6 +1205,10 @@ def estimate_resolution(orders, verbose=False, DEBUG_PLOTS=False):
     res_all_max = res_all_qhi - res_all_med
     if verbose: print("- R = %.0f^{+%.0f}_{-%.0f}" % \
                      (res_all_med, res_all_max, res_all_min))
+
+    # orders with too few arc lines take the median
+    fitted = {id(o): c for o, c in zip(orders, coeffs)}
+    coeffs = [fitted.get(id(o), np.array([res_all_med])) for o in all_orders]
 
     dout = {"R_med": res_all_med,
             "R_lo": res_all_qlo,
@@ -1117,9 +1280,17 @@ def extract_spectrum(spectrum, flats, comps, biases, idcomp_offset="auto",
                      thar_list=None,
                      remove_scattered=True,
                      pixel_flat=True,
+                     comp_times=None, arc_drift=None,
+                     arc_method="global",
                      DEBUG_PLOTS=False, **kwargs):
+    """Reduce one frame. `comp_times` (mid-exposure MJDs of `comps`) lets the
+    wavelength zero point follow the arcs through the night; pass `orders` and
+    `arc_drift` back in to reuse the night's solution."""
 
     radvel, bjd = get_barycorr(spectrum)
+    frame_mjd = np.nan
+    if isinstance(spectrum, str):
+        frame_mjd = mid_exposure_mjd(fits.getheader(spectrum))
     gain, read_noise = get_detector_noise(spectrum, verbose=verbose)
     gain, read_noise = measure_detector_noise(flats, biases, gain_hdr=gain,
                                               read_noise_hdr=read_noise,
@@ -1132,7 +1303,9 @@ def extract_spectrum(spectrum, flats, comps, biases, idcomp_offset="auto",
     flats = open_or_coadd_frame(flats)
     # before the scattered-light removal: the halo is real photons
     flats_raw = np.asarray(flats, dtype=float)
+    comp_list = comps if isinstance(comps, list) else [comps]
     comps = combine_arcs(comps, verbose=verbose)
+    comps_raw = comps
     biases = open_or_coadd_frame(biases)
     """
     # remove biases first
@@ -1172,14 +1345,25 @@ def extract_spectrum(spectrum, flats, comps, biases, idcomp_offset="auto",
                 spectrum, flats, comps, biases, orders, verbose=verbose)
 
         # extract calibration and solve dispersion relations for each identified order
-        orders = find_dispersion(orders, biases, comps, idcomp_dir,
-                                 idcomp_offset=idcomp_offset,
-                                 thar_list=thar_list,
-                                 verbose=verbose,
-                                 DEBUG_PLOTS=DEBUG_PLOTS)
+        if arc_method == "global":
+            orders = find_dispersion_global(orders, biases, comps, idcomp_dir,
+                                            thar_list=thar_list,
+                                            verbose=verbose)
+        else:
+            orders = find_dispersion(orders, biases, comps, idcomp_dir,
+                                     idcomp_offset=idcomp_offset,
+                                     thar_list=thar_list,
+                                     verbose=verbose,
+                                     DEBUG_PLOTS=DEBUG_PLOTS)
 
         # only keep orders that have a wavelength solution
         orders = [o for o in orders if o.wl is not None]
+        for o in orders:
+            o.wl_night = o.wl
+        if comp_times is not None:
+            arc_drift = measure_arc_drift(
+                orders, [open_or_coadd_frame(c) for c in comp_list],
+                comp_times, biases, comps_raw, verbose=verbose)
     elif remove_scattered:
         # geometry reused from an earlier frame, but this frame's halo is its own
         spectrum, flats, comps = _clean_scattered(
@@ -1203,6 +1387,17 @@ def extract_spectrum(spectrum, flats, comps, biases, idcomp_offset="auto",
     with shared_pool(frames) as pool:
         results = list(tqdm(pool.imap(extract_order, args), total=len(args)))
         orders = results
+
+    drift = 0.0
+    if arc_drift is not None and np.isfinite(frame_mjd):
+        # held constant outside the first and last arc
+        drift = float(np.interp(frame_mjd, *arc_drift))
+        if verbose:
+            print("- wavelength zero point moved by %+.3f km/s to the time of "
+                  "this frame" % drift)
+    for o in orders:
+        if o.wl_night is not None:
+            o.wl = o.wl_night * (1 + drift / (speed_of_light / 1000))
 
     if DEBUG_PLOTS:
         plt.title("Science, flat, arc, bias in each order")
@@ -1275,6 +1470,8 @@ def extract_spectrum(spectrum, flats, comps, biases, idcomp_offset="auto",
             "error": noise,
             "res": res_merged,
             "orders": orders,
+            "arc_drift": arc_drift,
+            "drift": drift,
             "bjd": bjd,
             "barycorr": radvel,
             "barycorr_applied": barycorr_applied}
