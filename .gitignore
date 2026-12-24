@@ -1,17 +1,32 @@
-/.venv/*
-/.venv/
-/.idea/*
-/.idea/
-*.xml
+# observations: only the example nights are in the repository
+*.fit
+*.fits
+/20[0-9][0-9]*/
+!/20240901/
+!/20240901/*.fit
+!/20250903/
+!/20250903/*.fit
+
+# reduced spectra, plots, logs
+/done*/
+*.dat
+*.pdf
+*.png
+*.log
+
+# local files that are not part of the pipeline
+/aux/
+*.pkl
+*.zip
+
+# Python, editors, system
 __pycache__/
-*.pyc
+*.py[cod]
 *.so
-/done/
+.venv/
+.pytest_cache/
+.ipynb_checkpoints/
+.idea/
+.vscode/
+.claude/
 .DS_Store
-/spectra_perek/
-/2026*
-/done*
-reduce*
-snr_vs_expval*
-fit_balmer_rv.py
-aux/

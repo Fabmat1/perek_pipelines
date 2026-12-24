@@ -13,6 +13,9 @@ ARC_SEED = os.path.join(PACKAGE_DIR, "arc_seed.json")
 # O2 A and B band lines from HITRAN
 O2_LINES = os.path.join(PACKAGE_DIR, "o2_lines.csv")
 
+# telluric water transmission, from the models of Moehler et al. 2014
+WATER_TABLE = os.path.join(PACKAGE_DIR, "water_table.npz")
+
 # example night bundled with the repository
 DEFAULT_DATA_DIR = os.path.join(PACKAGE_DIR, "20240901")
 

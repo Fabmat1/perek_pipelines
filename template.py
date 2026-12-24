@@ -90,6 +90,11 @@ def add_reduction_keys(header, s):
     header["O2SHIFT"] = (s["o2_shift"], "O2 band velocity removed [km/s]")
     header["O2ERR"] = (s["o2_err"], "Uncertainty of O2SHIFT [km/s]")
     header["O2BANDS"] = (s["o2_bands"], "O2 measurements; 0: typical offset")
+    if s["h2o_bands"]:
+        header["H2OCOL"] = (s["h2o_column"], "Water in the line of sight [mm]")
+        header["H2OSHIFT"] = (s["h2o_shift"],
+                              "Water line velocity, not applied [km/s]")
+    header["H2OBANDS"] = (s["h2o_bands"], "Water bands; 0: column WATER is 1")
     header["AIRORVAC"] = ("air", "Wavelength scale")
 
 
@@ -101,11 +106,13 @@ def write_atomic(path, write):
 
 def order_tables(s):
     """Per-order spectra, on the merged spectrum's velocity scale."""
-    return order_outputs(s["orders"], vel_corr=s["barycorr"])
+    return order_outputs(s["orders"], vel_corr=s["barycorr"],
+                         water=(s["h2o_column"], s["h2o_shift"]))
 
 
 ORDER_COLUMNS = (("WAVE", "wl", "Angstrom"), ("FLUX", "flux", None),
-                 ("ERROR", "error", None), ("RES", "res", None))
+                 ("ERROR", "error", None), ("RES", "res", None),
+                 ("WATER", "water", None))
 
 
 def write_orders_fits(path, tables, s, header):
@@ -142,7 +149,7 @@ def write_orders_ascii(odir, tables):
         data = np.column_stack([d[key] for _, key, _ in ORDER_COLUMNS])
         write_atomic(
             os.path.join(odir, "order_m%02d.dat" % d["m"]),
-            lambda p: np.savetxt(p, data, fmt="%.6f %.8g %.8g %.1f",
+            lambda p: np.savetxt(p, data, fmt="%.6f %.8g %.8g %.1f %.5f",
                                  header=" ".join(c[0] for c in ORDER_COLUMNS)))
 
 
@@ -234,7 +241,8 @@ def reduce_night(dir, fn_science=None,
             hdul.writeto(fp_save_fits, overwrite=True)
             print("> saved to", fp_save_fits)
 
-            d_save = np.vstack([s["wave"], s["flux"], s["error"], s["res"]]).T
+            d_save = np.vstack([s["wave"], s["flux"], s["error"], s["res"],
+                                s["water"]]).T
             np.savetxt(fp_save_ascii, d_save, fmt="%1.6f")
             print("> saved to", fp_save_ascii)
 

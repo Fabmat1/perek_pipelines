@@ -335,7 +335,8 @@ def test_order_files_hold_every_order_in_fits_and_ascii():
     orders = _order_block()
     s = {"orders": orders, "barycorr": 20.0,
          "bjd": 2460000.5, "drift": 0.1, "arcs_interpolated": False,
-         "o2_shift": -0.2, "o2_err": 0.1, "o2_bands": 0}
+         "o2_shift": -0.2, "o2_err": 0.1, "o2_bands": 0,
+         "h2o_column": np.nan, "h2o_shift": np.nan, "h2o_bands": 0}
     tables = order_tables(s)
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "a.fits")
@@ -350,6 +351,7 @@ def test_order_files_hold_every_order_in_fits_and_ascii():
                 hdu = hdul["ORDER_%02d" % d["m"]]
                 assert hdu.header["ORDER"] == d["m"]
                 assert np.array_equal(hdu.data["WAVE"], d["wl"])
+                assert np.all(hdu.data["WATER"] == 1)
                 text = np.loadtxt(os.path.join(tmp, "a",
                                                "order_m%02d.dat" % d["m"]))
                 assert np.allclose(text[:, 0], d["wl"], atol=1e-6)
@@ -1101,3 +1103,62 @@ def test_the_bluest_frame_is_traced_even_when_it_is_faint():
         images = trace_images(files, 0.0)
     assert list(bright) == [0, 1] and blue == 2
     assert len(images) == 2 and images[0].shape == (800, 60)
+
+
+def _water_orders(column, velocity, snr, seed=0):
+    """Orders over two of the red water bands, with a sloping continuum."""
+    from water import transmission
+    rng, out = np.random.default_rng(seed), []
+    for lo, hi in ((5880., 5976.), (7200., 7317.)):
+        wave = np.linspace(lo, hi, 1967)
+        res = np.linspace(27000., 33000., len(wave))
+        flux = transmission(wave, column, velocity, res) \
+            * np.linspace(900., 1100., len(wave))
+        error = np.full(len(wave), 1000. / snr)
+        out.append((wave, flux + rng.normal(0, error), error, res))
+    return out
+
+
+def test_water_column_and_velocity_are_recovered():
+    from water import water_column
+
+    for column in (5., 40.):
+        found, v, bands = water_column(_water_orders(column, 0.2, 100))
+        assert bands == 2
+        assert abs(found / column - 1) < 0.05 and abs(v - 0.2) < 0.35
+
+
+def test_water_is_left_alone_where_it_cannot_be_measured():
+    from water import transmission, water_column
+
+    column, v, bands = water_column(_water_orders(10., 0., 0.5)[:1])
+    assert bands == 0
+    wave = np.linspace(7200., 7300., 500)
+    assert np.all(transmission(wave, column, v, np.full(500, 3e4)) == 1)
+
+
+def test_water_transmission_uses_the_resolution_of_each_pixel():
+    from water import transmission
+
+    wave = np.linspace(7200., 7315., 4000)
+    low, high = (transmission(wave, 6., 0., np.full(4000, r))
+                 for r in (15000., 40000.))
+    both = transmission(wave, 6., 0., np.where(wave < 7250, 15000., 40000.))
+    assert np.allclose(both[wave < 7250], low[wave < 7250], atol=2e-3)
+    assert np.allclose(both[wave >= 7250], high[wave >= 7250], atol=2e-3)
+
+
+def test_water_model_leaves_the_o2_band_heads_alone():
+    from water import transmission
+
+    wave = np.linspace(7594., 7620., 2000)
+    assert transmission(wave, 40., 0., np.full(2000, 3e4)).min() > 0.9
+
+
+def test_water_lines_too_deep_to_divide_out_are_nan():
+    from water import MIN_TRANSMISSION, transmission
+
+    wave = np.linspace(7200., 7315., 4000)
+    t = transmission(wave, 55., 0., np.full(4000, 3e4))
+    assert np.isnan(t).any() and np.nanmin(t) >= MIN_TRANSMISSION
+    assert np.isfinite(transmission(wave, 4., 0., np.full(4000, 3e4))).all()

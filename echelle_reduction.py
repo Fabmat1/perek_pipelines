@@ -23,6 +23,7 @@ from merge import (find_bad_columns, median_resolution, merge_orders,
 from scattered import remove_background
 from tellurics import zero_point
 from tools import C_KMS
+from water import transmission, water_column
 
 
 def mid_exposure_mjd(header):
@@ -66,11 +67,13 @@ def wlshift(wl, vel_corr):
 
 
 def order_outputs(orders, max_wl=8900, margin=40, blaze_correct=True,
-                  blaze_min=0.05, vel_corr=None):
+                  blaze_min=0.05, vel_corr=None,
+                  water=(np.nan, np.nan)):
     """Per-order spectra on their own pixels: no continuum fit, no rebinning.
 
     Flux and error are flat-fielded already; the modelled residual blaze is
     divided out where there is one. `vel_corr` (km/s) shifts the wavelengths.
+    `water` is the telluric water column and its velocity.
     `margin` pixels go at each end, where the flat fails at the detector edge;
     `bad_columns` are left out.
     """
@@ -108,6 +111,7 @@ def order_outputs(orders, max_wl=8900, margin=40, blaze_correct=True,
             at_line = np.interp(o.cal_pix, pix, o.wl_night)
             fit_rms = C_KMS * float(np.sqrt(np.mean(np.square(
                 (o.cal_wl - at_line) / at_line))))
+        water_lines = transmission(wl, *water, res)
         if vel_corr is not None:
             wl = wlshift(wl, vel_corr)
         # an infinite error marks a saturated or lost pixel
@@ -123,6 +127,7 @@ def order_outputs(orders, max_wl=8900, margin=40, blaze_correct=True,
                     "error": np.where(np.isfinite(err) & (err > 0),
                                       err, np.nan)[rows],
                     "res": res[rows],
+                    "water": water_lines[rows],
                     "blaze_correct": blaze is not None,
                     "n_lines": 0 if o.wl_predicted else len(o.cal_wl),
                     "fit_rms": fit_rms,
@@ -204,6 +209,10 @@ def reduce_frame(path, night, normalize=True, verbose=False,
     if verbose:
         print("- O2 bands: scale off by %+.3f +- %.3f km/s, corrected "
               "(%d measured)" % (o2_shift, o2_err, len(o2_bands)))
+    water = water_column([(o.wl, o.science, o.science_err,
+                           order_resolution(o, o.wl)) for o in orders])
+    if verbose:
+        print("- water: %.1f mm at %+.3f km/s (%d bands)" % water)
 
     if DEBUG_PLOTS:
         diagnostics.frames(night["bias"], night["flat"], night["arc"], image)
@@ -221,15 +230,20 @@ def reduce_frame(path, night, normalize=True, verbose=False,
         orders, night["resolution"], normalize=normalize,
         DEBUG_PLOTS=DEBUG_PLOTS, verbose=verbose)
     res = merge_resolution(wave, orders)
+    water_lines = transmission(wave, *water[:2], res)
     if barycorr is not None:
         wave = wlshift(wave, barycorr)
 
     good = np.isfinite(flux) & (flux > -np.nanmedian(flux))
     good[[0, -1]] = False
-    wave, flux, error, res = wave[good], flux[good], error[good], res[good]
+    wave, flux, error, res, water_lines = (
+        a[good] for a in (wave, flux, error, res, water_lines))
     known = np.isfinite(error) & (error > 0)
     error[~known] = np.interp(wave[~known], wave[known], error[known])
     return {"wave": wave, "flux": flux, "error": error, "res": res,
-            "orders": orders, "bjd": bjd, "barycorr": barycorr,
+            "water": water_lines, "orders": orders,
+            "bjd": bjd, "barycorr": barycorr,
             "drift": drift, "arcs_interpolated": arc_drift is not None,
-            "o2_shift": o2_shift, "o2_err": o2_err, "o2_bands": len(o2_bands)}
+            "o2_shift": o2_shift, "o2_err": o2_err, "o2_bands": len(o2_bands),
+            "h2o_column": water[0], "h2o_shift": water[1],
+            "h2o_bands": water[2]}

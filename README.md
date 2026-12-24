@@ -46,9 +46,9 @@ have output are skipped.
 ## Output
 
 - `<frame>_<object>.fits`, `.dat`: merged, normalised spectrum (wavelength,
-  flux, error, resolution).
+  flux, error, resolution, water transmission).
 - `orders/<frame>_<object>.fits`: one extension `ORDER_NN` per order, with
-  `WAVE`, `FLUX`, `ERROR` and `RES`. NN is the physical order number. The
+  `WAVE`, `FLUX`, `ERROR`, `RES` and `WATER`. NN is the physical order number. The
   orders are flat-fielded but not normalised or rebinned.
 
 ```python
@@ -65,6 +65,8 @@ Wavelengths are in air, in Angstrom, and barycentric if `BARYAPPL` is true.
 | `ARCDRIFT` | arc drift applied, km/s |
 | `O2SHIFT`, `O2ERR` | O2 zero-point error removed and its uncertainty, km/s |
 | `O2BANDS` | number of O2 measurements used |
+| `H2OCOL`, `H2OBANDS` | water in the line of sight (mm), number of bands used |
+| `H2OSHIFT` | velocity of the water lines, km/s; a check, not applied |
 | `WAVERMS`, `WAVENLIN` | arc line residual (km/s) and number of lines, per order |
 | `WAVEPRED` | order solution predicted from its neighbours |
 
@@ -77,6 +79,19 @@ typical offset instead.
 
 The run stops if the order numbers are ambiguous. `arc_seed.json` is the
 starting point for every night.
+
+## Telluric water lines
+
+The flux is not corrected. `WATER` is the transmission of the water lines at
+the resolution of each pixel, so flux and error divided by it are free of them:
+
+```python
+flux = data["FLUX"] / data["WATER"]
+```
+
+`WATER` is NaN where less than 20% of the light gets through, and 1 everywhere
+if the water could not be measured (`H2OBANDS` = 0). O2 lines are not included.
+The model comes from Moehler et al. (2014, A&A 568, A9).
 
 ## Notes
 
